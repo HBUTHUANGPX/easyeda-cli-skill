@@ -22,22 +22,69 @@
 
 ---
 
-## R2. LCSC Basic-First Batch Part Selection (立创基础库批量选型)
-1. **Verify APIs**: `LIB_Device.batchSearchDevices`, `LIB_Device.getByLcscIds`, `ELIB_DeviceJlcLibraryCategory`.
+## R2. LCSC Basic-First Batch Part Selection with Per-Item Fallback (立创基础库批量选型与回退)
+1. **Verify APIs**: `LIB_Device.batchSearchDevices`, `LIB_Device.getByLcscIds`, `LIB_Device.search`, `ELIB_DeviceJlcLibraryCategory`.
 2. **Pre-flight**: Check `doctor.runMode !== "OFFLINE"`. Confirm required electrical specs (package, voltage/current derating) with user.
-3. **Batch Query Skeleton** (one `invoke` round-trip instead of N serial calls):
+3. **Resilient Batch → Bounded Per-Item Fallback Skeleton** (handles `"result.lists" is not an array`, empty/partial returns; never blindly picks first fuzzy hit):
    ```javascript
-   // Confirm exact options/fields with: doc api --class-name ILIB_DeviceBatchSearchOptions
-   const res = await eda.lib_Device.batchSearchDevices(__CLI__.args);
-   return res.map((g) => ({
-     query: g.query,
-     top: (g.items || []).slice(0, 5).map((x) => ({
-       lcsc: x.lcscId || x.supplierId, name: x.name, footprint: x.footprintName,
-       category: x.jlcLibraryCategory, stock: x.stock
-     }))
-   }));
+   // Confirm exact options & return fields with: doc api --class-name LIB_Device
+   const { queries } = __CLI__.args; // [{ wd, exactLcsc?, exactMpn?, limit }]
+   const resolved = {}, ambiguous = {}, outOfStock = [], queryFailed = [];
+   const unresolved = [];
+   const summarize = (x) => ({
+     lcscId: x.lcscId || x.supplierId || null,
+     mpn: x.mpn || x.name || null,
+     footprint: x.footprintName || null,
+     libraryCategory: x.jlcLibraryCategory ?? null,
+     libraryCategoryVerified: x.jlcLibraryCategory != null,
+     stock: x.stock ?? null,
+     stockVerified: typeof x.stock === 'number',
+   });
+   const pickMatches = (q, items) => {
+     const hasExact = Boolean(q.exactLcsc || q.exactMpn);
+     if (!hasExact) return { exact: [], fuzzy: items };
+     const exact = items.filter((x) =>
+       (!q.exactLcsc || (x.lcscId || x.supplierId) === q.exactLcsc) &&
+       (!q.exactMpn || (x.mpn || x.name) === q.exactMpn)
+     );
+     return { exact, fuzzy: items };
+   };
+   try {
+     const groups = await eda.lib_Device.batchSearchDevices({ queries });
+     if (!Array.isArray(groups)) throw new Error('batchSearchDevices returned non-array');
+     const byWd = new Map(groups.map((g) => [g?.query || g?.wd, Array.isArray(g?.items) ? g.items : null]));
+     for (const q of queries) {
+       const items = byWd.get(q.wd);
+       if (!Array.isArray(items)) { unresolved.push(q); continue; }
+       const { exact, fuzzy } = pickMatches(q, items);
+       if (exact.length === 1) resolved[q.wd] = summarize(exact[0]);
+       else if (exact.length > 1 || fuzzy.length > 0) ambiguous[q.wd] = (exact.length ? exact : fuzzy).slice(0, 5).map(summarize);
+       else unresolved.push(q);
+     }
+   } catch (batchErr) {
+     unresolved.push(...queries);
+   }
+   // Bounded per-item fallback ONLY for failed/unresolved queries
+   for (const q of unresolved) {
+     try {
+       const hits = q.exactLcsc
+         ? await eda.lib_Device.getByLcscIds(q.exactLcsc)
+         : await eda.lib_Device.search(q.wd, undefined, undefined, undefined, q.limit || 10, 1);
+       const list = Array.isArray(hits) ? hits : (hits ? [hits] : []);
+       if (list.length === 0) {
+         outOfStock.push({ query: q.wd, reason: 'verified_no_results' });
+       } else {
+         const { exact, fuzzy } = pickMatches(q, list);
+         if (exact.length === 1) resolved[q.wd] = summarize(exact[0]);
+         else ambiguous[q.wd] = (exact.length ? exact : fuzzy).slice(0, 5).map(summarize); // Never blindly pick first fuzzy hit!
+       }
+     } catch (itemErr) {
+       queryFailed.push({ query: q.wd, error: itemErr?.message || String(itemErr) });
+     }
+   }
+   return { resolved, ambiguous, outOfStock, queryFailed };
    ```
-4. **Verify**: Prioritize `STANDARD` (Basic) in-stock SMT parts; present Basic vs Extended counts at **CP1** for user approval.
+4. **Verify**: Prioritize `STANDARD` (Basic) in-stock SMT parts; explicitly distinguish `queryFailed` vs `outOfStock` and report `libraryCategoryVerified` / `stockVerified` at **CP1**.
 
 ---
 
@@ -47,15 +94,16 @@
 3. **Workflow**:
    - Place functional blocks in zoned coordinates → immediately call `SCH_SourcePin.getGeometry` on every IC/polarized part to verify pin numbers & post-rotation coordinates.
    - Generate orthogonal outward stubs from exact pin coordinates → attach `addNetLabel` / `addNetFlag` / `setNoConnect`.
+   - Before any `SCH_SourcePrimitiveComponent.update` / move, save a pre-mutation snapshot (`before.json`) and after updating run `audit_artifacts.py component-integrity --before before.json --after after.json` (blocks ECO if `Device`/`Symbol`/`Footprint`/`Supplier Part` or pin nets were silently cleared).
    - Await `waitForPersistReady({ projectId })` → activate schematic → await `waitForAllDocsConsistent({ timeoutMs: 60000 })`.
-4. **Verify (Gate 1 + 2)**: Run `checkComponentOverlaps()` + `SCH_Drc.check()` (`0` errors) + export netlist + `audit_artifacts.py netlist` (`0` FAILs) + `eda-run validate`. Pause at **CP2**.
+4. **Verify (Gate 1 + 2)**: Run `checkComponentOverlaps()` + `SCH_Drc.check()` (`0` errors) + export netlist + `audit_artifacts.py netlist` (`0` FAILs, check parsed pin counts) + `eda-run validate` + CP2 readability renders. Pause at **CP2**.
 
 ---
 
 ## R4. ECO Schematic→PCB + 4-Layer JLC Stackup & `PCB_Drc` Setup
 1. **Verify APIs**: `PCB_Document.importChanges`, `PCB_Document.beginCommandGroup`, `PCB_Layer.setTheNumberOfCopperLayers`, `PCB_Layer.getStackup`, `PCB_Drc.getCurrentRuleConfiguration`, `PCB_Drc.overwriteCurrentRuleConfiguration`, `PCB_Drc.createNetClass`, `PCB_Drc.createDifferentialPair`.
 2. **Invariants**: Convert `mm` → `mil` (`mm / 0.0254`); set canvas origin cleanly; lock mechanicals & edge connectors first; note 0.5 oz inner copper default on JLC economic 4L stackups.
-3. **Workflow**: Snapshot existing project → activate PCB & await `waitForDocumentReady` → `importChanges` → wrap outline/mounting holes/stackup/net-class/DRC setup in `beginCommandGroup` / `commitCommandGroup` (rollback on error).
+3. **Workflow**: Snapshot existing project → activate PCB & await `waitForDocumentReady` → `importChanges` → wrap outline/mounting holes/stackup/net-class/DRC setup in `beginCommandGroup` (capturing `groupId`) / `commitCommandGroup(groupId)` / `rollbackCommandGroup(groupId)` (per `references/api-and-runtime.md` §5).
 4. **Verify**: Confirm imported component count == schematic count, layer stackup matches spec, and locked mechanical positions match user constraints (**CP3**).
 
 ---
@@ -63,10 +111,10 @@
 ## R5. Hybrid Routing (Critical Manual + Async Autoroute) + Pour Rebuild + DRC 0
 1. **Verify APIs**: `PCB_Document.getRatlines`, `PCB_Document.startAutoRouting`, `PCB_Document.getAutoJobStatus`, `PCB_Document.getAutoJobLog`, `PCB_Document.cancelAutoJob`, `PCB_Document.importAutoRouteSesFile`, `PCB_ManufactureData.getDsnFile`, `PCB_Drc.checkDetailed`.
 2. **Workflow**:
-   - Place critical subsystems (power loop, decoupling `<= 2 mm`, crystal `<= 5 mm`, inline ESD, antenna keepout); route & lock critical power/clock/diff-pair nets first.
+   - Place critical subsystems (power loop, decoupling near supply pins per IC datasheet / ~2 mm guideline with explicit measurement definition, crystal near clock pins, inline ESD, antenna keepout); route & lock critical power/clock/diff-pair nets first.
    - Announce long job to user → start `startAutoRouting(...)` (or export DSN → `easyeda-pcb-router` → `importAutoRouteSesFile`) → poll `getAutoJobStatus(jobId)` with backoff (never use blocking `autoRouting()` on dense boards).
    - Add GND/power copper pours with thermal relief & dead-copper removal → **rebuild all pours**.
-3. **Verify (Gate 3)**: Run `PCB_Drc.checkDetailed` (`0` errors) + `getRatlines()` (`0` unrouted). Cap automated fix loops at **3 iterations**, then pause at **CP4**.
+3. **Verify (Gate 3)**: Run `PCB_Drc.checkDetailed` (`0` errors) + `getRatlines()` (`0` unrouted). Cap automated fix loops at **3 iterations**, record measurement definitions/exceptions & evidence status (`Calculated` vs `Unverified`), then pause at **CP4**.
 
 ---
 
@@ -81,13 +129,19 @@
 1. **Verify APIs**: `PCB_ManufactureData.getGerberFile`, `getBomFile`, `getPickAndPlaceFile`, `get3DFile`, `getPdfFile`, `getInteractiveBomFile`, `SYS_FileSystem.saveFileToFileSystem`. **NEVER call `place*Order` or `get*OrderUrl`!**
 2. **Pre-flight**: Confirm Gate 1–3 are all `0` errors and pours are freshly rebuilt; create `<project-dir>/releases/<ver>/` first (`saveFileToFileSystem` does not auto-mkdir).
 3. **Export**: Save Gerber ZIP, BOM, CPL, STEP 3D, PDF schematic/assembly, and iBOM into `<project-dir>/releases/<ver>/` using `saveFileToFileSystem`.
-4. **Offline Gate-4 Audit**:
+4. **Offline Gate-4 Audit (with PCB Baseline Parity)**:
+   - Export `tmp/pcb_baseline.json` (designator, footprint, layer, x, y, rotation, unit/origin, pads+nets) so orientation & pad-net parity are verified in addition to numeric CSV syntax.
    ```bash
    python3 "<skill-dir>/scripts/audit_artifacts.py" gerber "<rel>/Gerber.zip" --layers 4 --smt --text
-   python3 "<skill-dir>/scripts/audit_artifacts.py" bom-cpl --bom "<rel>/BOM.csv" --cpl "<rel>/CPL.csv" --gerber "<rel>/Gerber.zip" --text
+   python3 "<skill-dir>/scripts/audit_artifacts.py" pcb-audit \
+     --pcb-ref "<tmp/pcb_baseline.json>" --netlist "<tmp/netlist.json>" --cpl "<rel>/CPL.csv" \
+     --allow-symmetric-180 --text
+   python3 "<skill-dir>/scripts/audit_artifacts.py" bom-cpl \
+     --bom "<rel>/BOM.csv" --cpl "<rel>/CPL.csv" --gerber "<rel>/Gerber.zip" \
+     --pcb-ref "<tmp/pcb_baseline.json>" --allow-symmetric-180 --text
    python3 "<skill-dir>/scripts/audit_artifacts.py" manifest "<rel>" --out "<rel>/release_manifest.json"
    ```
-   Report all absolute paths, SHA256 manifest, and SMT 3D-preview rotation watchlist at **CP5**.
+   Report all absolute paths, SHA256 manifest, SMT 3D-preview watchlist, and CP5 evidence table (explicitly listing unverified functional/bench tests) at **CP5**.
 
 ---
 

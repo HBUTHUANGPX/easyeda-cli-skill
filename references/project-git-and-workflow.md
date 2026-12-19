@@ -53,11 +53,11 @@ tmp/
 ## 4. Human-in-the-Loop Checkpoints (CP1–CP5) & Resumable Design State
 
 For non-trivial from-scratch boards, **never blind-run one prompt straight to Gerber**. Pause briefly for user confirmation at 5 natural milestones:
-- **CP1 (Spec & BOM)**: Confirm power tree, core ICs, mechanical outline, layer count, and live-verified LCSC BOM (Basic vs Extended count).
-- **CP2 (Schematic Sign-Off)**: Present ERC = `0`, netlist semantic audit = `PASS`, pinout checks, and rendered schematic PNGs.
-- **CP3 (Board Outline & Mechanical Locks)**: Confirm outline dimensions, mounting holes, stackup, and locked edge-connector coordinates.
-- **CP4 (PCB Layout & Routing Sign-Off)**: Present DRC = `0`, `0` ratlines, rebuilt copper pours, and 2D/3D visual screenshots.
-- **CP5 (Manufacturing Bundle)**: Present Gate-4 Gerber/BOM/CPL audit results, SMT rotation watchlist, and absolute file paths (never auto-order!).
+- **CP1 (Spec & BOM)**: Confirm power tree, core ICs, mechanical outline, layer count, and live-verified LCSC BOM (Basic vs Extended counts, `libraryCategoryVerified`, `stockVerified`, `queryFailed` vs `outOfStock`).
+- **CP2 (Schematic Readability & Electrical Readiness)**: Present ERC = `0`, netlist semantic audit = `PASS` (with parsed pin counts), pinout checks, **and schematic readability review** (local wiring clarity, functional zoning, key calculated component parameters, label collision check, rendered PNGs + explicit manual review list).
+- **CP3 (Board Outline, Stackup & Mechanical Locks)**: Confirm outline dimensions, mounting holes, stackup, locked edge-connector coordinates, and key placement constraint sources.
+- **CP4 (PCB Layout & Routing Sign-Off)**: Present DRC = `0`, `0` ratlines, rebuilt copper pours, 2D/3D visual screenshots, and explicit **measurement definitions** (pad center-to-center vs edge-to-edge vs copper trace length) + exception rationale for decoupling/power-loop guidelines (never treat fixed guideline distances alone as pass/fail electrical proof).
+- **CP5 (Manufacturing Bundle, Safety Boundaries & Bench Test Plan)**: Present Gate-4 Gerber/BOM/CPL/`pcb-audit` results, SMT rotation watchlist, **battery/protection boundaries, connector polarity, charging limits, missing SPICE/thermal models (marked `Unverified`), and required physical bench bring-up tests** (never auto-order!).
 
 **Lightweight Resumable Checklist**: For multi-turn or multi-session designs, keep a single `tmp/design_state.md` (or `.json`) inside the project root recording: current checkpoint (`CP1..CP5`), confirmed spec & LCSC parts, latest snapshot path, and remaining DRC/ERC items — enabling clean resumption after `/compact` or a new session.
 
@@ -71,15 +71,32 @@ When the user hands over an existing `.eprj3` / `.epro2` project ("review this b
 3. Run `audit_artifacts.py netlist` + `bom-cpl` (if CPL exists) and cross-check parts via `LIB_Device.getByLcscIds` for stock/Basic status.
 4. Deliver a severity-ranked report (`Blocker` / `Major` / `Minor`) covering power rails, level shifting, pull-ups, UART TX/RX crossover, USB polarity, crystal caps, decoupling, and DFM risks.
 
-## 6. Standardized Hardware Delivery Report Template
+## 6. Standardized CP2–CP5 Evidence-Tracked Acceptance Report Template
 
-Include these concrete items when closing a task:
-- **Environment**: Edition (`lceda-pro`/`easyeda-pro`), version, `doctor` (`endpoint`, `connected`, `versionMatch`, `runMode`).
-- **Execution Path**: Source API vs Canvas API, barriers awaited (`waitForPersistReady` / `waitForAllDocsConsistent`), PCB command groups used.
-- **4-Gate Verification Summary**:
-  - Gate 1 (`format validate`): `PASS / FAIL` (files checked, errors/warnings)
-  - Gate 2 (Schematic ERC + Netlist Audit): `0 errors`, single-pin/typo check status
-  - Gate 3 (PCB DRC + Ratlines + Pour Rebuild): `0 errors`, `0 ratlines`
-  - Gate 4 (Gerber + BOM/CPL + Visual QA): layer check, board dims, Basic/Extended counts, visual check notes
-- **Artifacts**: Absolute paths of exported Gerber ZIP, BOM, CPL, STEP, PDF, iBOM, `board_pins.h`, and `release_manifest.json` (SHA256).
-- **Session Hygiene & Manual Action Items**: Confirm CLI sessions closed with `--destroy` (`origin:user` untouched) + list high-risk SMT rotation parts to inspect in JLCPCB 3D preview before ordering.
+Strictly separate **Design Rule Checks (ERC/DRC)**, **Analytical/Simulated Functional Checks**, and **Physical Bench Verification** — and record **Human Risk Acceptance** separately from **"Test Passed"**.
+
+Use the 5-state evidence vocabulary on every check row:
+- `Calculated` — derived analytically from nominal component values/formulas (not yet bench-tested)
+- `Simulated` — verified via SPICE/PI/thermal simulation with explicit model provenance
+- `Bench-Tested` — physically measured on assembled hardware
+- `Unverified` — not simulated or measured (missing model or requires physical board bring-up)
+- `N/A` — not applicable to this board (state applicability condition)
+
+### Report Structure
+- **Environment & Execution**: Edition (`lceda-pro`/`easyeda-pro`), version, `doctor` (`endpoint`, `connected`, `versionMatch`, `runMode`), Source vs Canvas path, barriers awaited, PCB `groupId` command groups used.
+- **Evidence Matrix**:
+
+| Gate / CP | Item | Applicability | Basis / Constraint | Method | Evidence Status | Result | Artifact Evidence | Risk Acceptance |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| CP2 / G1-2 | Format + ERC + Netlist | All boards | V3 schema, ERC 0, 0 orphan nets | `eda-run validate`, `SCH_Drc`, `audit_artifacts.py netlist` | `Calculated` (Static) | PASS | `tmp/netlist_audit.json`, `tmp/sch.png` | None needed |
+| CP4 / G3 | PCB DRC + Ratlines | All boards | JLC 2/4L rules, 0 unrouted | `PCB_Drc.checkDetailed`, `getRatlines` | `Calculated` (Static) | PASS | `tmp/drc.json`, `tmp/pcb_top.png` | None needed |
+| CP4 | Decoupling proximity | IC supply pins | Datasheet + ~2 mm guideline (center-to-center) | Pad center distance + trace length check | `Calculated` | 2.12 mm center-to-center (exception noted) | `tmp/pcb_baseline.json` | Human review required |
+| CP5 / G4 | Gerber / BOM / CPL / PCB Baseline | SMT release | Layer set, finite coords, PCB↔CPL parity | `audit_artifacts.py gerber`, `pcb-audit`, `bom-cpl --pcb-ref` | `Calculated` (Export) | PASS (factory 3D preview pending) | `releases/v1/release_manifest.json` | Factory 3D SMT check pending |
+| CP5 | Functional & Thermal | Circuit-specific | Target timing, brightness, UVLO, charge cutoff, temp rise | Optional SPICE (if models exist) + bench bring-up | `Unverified` | Pending physical board | `N/A` (missing SPICE models) | **Not tested** — bench test mandatory |
+
+### Sanitized Worked Example (555 Breathing-LED Prototype)
+Even when ERC = `0`, DRC = `0`, `0` ratlines, and all Gate-4 file checks pass, report remaining unverified items transparently:
+- **Breathing period (~4.57 s)**: `Calculated` from nominal RC time constant (`R`, `C` tolerances and capacitor voltage/temperature drift not yet measured; SPICE omitted due to missing vendor subcircuit model → `Unverified` in simulation).
+- **Decoupling (`U2` VDD to `C3` power pad)**: Measured **2.12 mm pad-center-to-pad-center** (pad edge-to-edge ~1.1 mm, routed copper length ~2.4 mm); ~2 mm guideline is advisory for a low-frequency CMOS 555 — exception documented for human acceptance at CP4, not an electrical failure.
+- **Unverified Physical Bench Items (Mandatory Before Sign-Off)**: Perceived LED brightness curve, low-voltage startup boundary, battery protection / charge termination cutoff & connector polarity check, and steady-state thermal rise under worst-case supply.
+- **Session Hygiene**: Confirm CLI sessions closed with `--destroy` (`origin:user` untouched) + list `manualAssemblyCheckRequired` parts for JLCPCB/嘉立创 3D SMT preview.

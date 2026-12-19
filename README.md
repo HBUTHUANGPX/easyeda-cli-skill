@@ -10,7 +10,7 @@ Built on top of [`easyeda/easyeda-cli-skill`](https://github.com/easyeda/easyeda
 - **Thin Always-Loaded Kernel (`SKILL.md` ~130 lines)**: Slashes baseline context overhead by ~80% while loading domain guides on demand from `references/`.
 - **Two-Tier Dependency Contract**:
   - **Tier 0 (Zero Dependencies — Pure Bash or Native Windows PowerShell 5.1+)**: `detect-easyeda-cli.{sh,ps1,cmd}` and `eda-run.{sh,ps1}` (EPIPE-safe execution, UTF-8 Win32-safe `--code-file` invoke, recursive `format validate`, safe CLI-session cleanup).
-  - **Tier 1 (Optional Python 3.8+ Stdlib Only — Zero `pip` Installs)**: `scripts/audit_artifacts.py` for offline `netlist`, `bom-cpl` (UTF-16LE TSV & UTF-8 CSV), `gerber` (MM/INCH auto-parse), `.eprj3` semantic `diff`, MCU `pinmap` (`board_pins.h`), and SHA256 `manifest` generation.
+  - **Tier 1 (Optional Python 3.8+ Stdlib Only — Zero `pip` Installs)**: `scripts/audit_artifacts.py` for offline `netlist` (native `pinInfoMap` + `pins` + Protel2), strict `bom-cpl` (UTF-16LE TSV & UTF-8 CSV + optional `--pcb-ref`), `pcb-audit` (pad-net & orientation baseline parity), `component-integrity` (Source update association guard), `gerber` (MM/INCH auto-parse), `.eprj3` semantic `diff`, MCU `pinmap` (`board_pins.h`), and SHA256 `manifest` generation.
 - **Discovery-First Hardware Guardrails**: Strictly queries the installed client's `--help` and `doc api` / `doc format`, enforces Source API barriers & PCB command groups, prevents fabricated LCSC parts, blocks silent order-upload APIs (`place*Order` / `get*OrderUrl`), and enforces 4-Gate manufacturing sign-off.
 
 ---
@@ -55,7 +55,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.claude\skills\easyed
 | `SKILL.md` | Thin always-loaded routing kernel & hard redlines |
 | `scripts/detect-easyeda-cli.{sh,ps1,cmd}` | Hardened zero-dep cross-platform client & health detector |
 | `scripts/eda-run.{sh,ps1}` | Zero-dep EPIPE-safe CLI wrapper (`exec`, `invoke`, `validate`, `cleanup-cli-sessions`) |
-| `scripts/audit_artifacts.py` | Optional stdlib-only Python offline auditor (`netlist`, `bom-cpl`, `gerber`, `diff`, `pinmap`, `manifest`) |
+| `scripts/audit_artifacts.py` | Optional stdlib-only Python offline auditor (`netlist`, `bom-cpl`, `pcb-audit`, `component-integrity`, `gerber`, `diff`, `pinmap`, `manifest`) |
 | `references/api-and-runtime.md` | Source APIs, wait barriers, PCB command groups, error recovery, ZH→EN glossary |
 | `references/schematic-and-parts.md` | LCSC Basic/Extended live search, `10 mil` grid, `getGeometry()`, overlap/ERC/netlist loop |
 | `references/pcb-and-manufacturing.md` | Units, JLC 2/4/6L stackups, `PCB_Drc`, routing/pour, 4-Gate sign-off, Visual QA, SMT/DFM safety |

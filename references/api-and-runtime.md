@@ -79,17 +79,44 @@ Source writes return once queued — **not** when flushed to disk or reflected i
 
 ## 5. Native PCB Command Groups (Atomic Rollback, v4.1.93+)
 
-For batch PCB edits, wrap mutations in a command group so partial failures roll back cleanly and human engineers get a single `Ctrl+Z` undo step (only one group may be open at a time — check `doc api --class-name PCB_Document`):
+For batch PCB edits, wrap mutations in a command group so partial failures roll back cleanly and human engineers get a single `Ctrl+Z` undo step. Verify all three method signatures via `doc api --class-name PCB_Document` (`beginCommandGroup` returns `{ groupId }`; both `commitCommandGroup(groupId)` and `rollbackCommandGroup(groupId)` require `groupId: string` and return `boolean`). Only one group may be open at a time:
 
 ```javascript
-const canGroup = typeof eda?.pcb_Document?.beginCommandGroup === 'function';
-if (canGroup) await eda.pcb_Document.beginCommandGroup('ai-batch-update');
+const canGroup =
+  typeof eda?.pcb_Document?.beginCommandGroup === 'function' &&
+  typeof eda?.pcb_Document?.commitCommandGroup === 'function' &&
+  typeof eda?.pcb_Document?.rollbackCommandGroup === 'function';
+
+let groupId = null;
+let committed = false;
+if (canGroup) {
+  const started = await eda.pcb_Document.beginCommandGroup('ai-batch-update');
+  groupId = started?.groupId;
+  if (typeof groupId !== 'string' || !groupId) {
+    throw new Error('beginCommandGroup failed: missing groupId; aborting before batch mutations');
+  }
+}
+
 try {
   // ... batch PCB edits ...
-  if (canGroup) await eda.pcb_Document.commitCommandGroup();
-} catch (err) {
-  if (canGroup) await eda.pcb_Document.rollbackCommandGroup();
-  throw err;
+  if (groupId) {
+    committed = await eda.pcb_Document.commitCommandGroup(groupId);
+    if (committed !== true) {
+      throw new Error(`commitCommandGroup(${groupId}) returned ${String(committed)}; do NOT save as success`);
+    }
+  }
+} catch (primaryErr) {
+  if (groupId && !committed) {
+    try {
+      const rolledBack = await eda.pcb_Document.rollbackCommandGroup(groupId);
+      if (rolledBack !== true) {
+        primaryErr.rollbackWarning = `rollbackCommandGroup(${groupId}) returned ${String(rolledBack)}; PCB state uncertain, do NOT save`;
+      }
+    } catch (rbErr) {
+      primaryErr.rollbackWarning = `rollbackCommandGroup(${groupId}) threw: ${rbErr?.message || String(rbErr)}; PCB state uncertain, do NOT save`;
+    }
+  }
+  throw primaryErr; // Never mask the primary error; do NOT proceed to save()
 }
 ```
 
@@ -132,3 +159,5 @@ try {
 | `EPIPE` stack trace from CLI | Output piped to `head` / `grep -m1` | Use `scripts/eda-run.{sh,ps1}` or redirect to temp file before slicing. |
 | `versionMatch: false` in `doctor` | Running editor bridge ≠ CLI binary version | Stop and ask user to restart (or upgrade) the desktop client. |
 | `mode switch` rejected | `ONLINE` mode is immutable | Explain to user; only `offline` ↔ `half_offline` can switch (and requires user confirmation). |
+| `batchSearchDevices` throws `"result.lists" is not an array` or partial shape error | Client/server/mode batch-search response anomaly | Keep already-resolved items; fall back only for failed queries via `LIB_Device.getByLcscIds` / `LIB_Device.search` (verify signatures first) and separate `queryFailed` from `outOfStock` (see `references/schematic-and-parts.md`). |
+| `commitCommandGroup` returns `false` or `rollbackCommandGroup` fails | Command group commit/rollback failed or state uncertain | Preserve the first error, record rollback failure separately, do **not** save as success, and restore pre-edit snapshot before retrying. |

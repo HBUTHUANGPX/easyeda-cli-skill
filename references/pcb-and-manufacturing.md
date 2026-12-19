@@ -39,7 +39,8 @@ All PCB design rules live under **`PCB_Drc`** (there is no `PCB_DesignRule` clas
 
 ## 4. Placement, Hybrid Routing, Copper Pour & DFM Hygiene
 
-- **Placement Order**: Locked mechanicals/connectors → Core MCU centered and rotated to minimize ratline crossings (`PCB_Document.getRatlines()`) → Power stage isolated near input → Decoupling caps `<= 2 mm` from IC supply pins → Crystal `<= 5 mm` from MCU clock pins → Peripherals grouped near their connectors.
+- **Placement Order & Measurement Discipline**: Locked mechanicals/connectors → Core MCU centered and rotated to minimize ratline crossings (`PCB_Document.getRatlines()`) → Power stage isolated near input → Decoupling caps close to IC supply pins (guideline `~2 mm`, always prioritize IC datasheet requirements!) → Crystal close to MCU clock pins (guideline `~5 mm`) → Peripherals grouped near their connectors.
+  - **Always specify how layout distances are measured** (pad-center-to-pad-center vs pad-edge-to-pad-edge vs routed copper trace + return loop length) and document constraint source & exception rationale at CP3/CP4; a fixed rule-of-thumb distance alone never proves or disproves electrical performance.
 - **Critical Subcircuit Layout Redlines**:
   - **Buck/Boost DC-DC**: Minimize hot switching loop (input cap → switch/IC → inductor → output cap); keep SW node short and wide; do not route sensitive signals under the inductor.
   - **Crystal**: Keep trace pair short and symmetric; keep ground plane clean underneath; avoid crossing digital/power traces.
@@ -72,11 +73,19 @@ Never declare a PCB "done" until all 4 gates pass:
 - **Gate 4 (Manufacturing Artifacts & Visual QA)**:
   1. Export locally via `PCB_ManufactureData` (`getGerberFile`, `getBomFile`, `getPickAndPlaceFile`, `get3DFile`, `getPdfFile`, optionally `getInteractiveBomFile` for hand-soldering iBOM) saved inside `allowedProjectRoots` via `saveFileToFileSystem`.
   2. Adapt BOM/CPL headers & ordering notes to the detected `edition` (`mainland` → 嘉立创下单助手 / 立创商城 vs `international` → JLCPCB / LCSC).
-  3. Run deterministic offline audits:
+  3. **Export PCB Baseline & Run Deterministic Offline Audits (Format vs Orientation)**:
+     - Format checks alone (`bom-cpl` without `--pcb-ref`) validate finite X/Y/rotation numbers and board bounds, **not** electrical polarity or rotation correctness (`180°` is syntactically valid even when reversed!).
+     - Export an optional `pcb_baseline.json` from the PCB (`unit`, `origin`, `centerMode`, `bottomMirrorConvention`, and `components[].{designator, footprint, layer, x, y, rotation, mountType, polaritySensitive, zeroAngleOffsetDeg, pads:[{pad, net, type}]}` — query exact getter names via `doc api --class-name PCB_PrimitiveComponent` / `PCB_PrimitivePad`) and run:
      ```bash
      python3 "<skill-dir>/scripts/audit_artifacts.py" gerber "<gerber.zip>" --layers 4 --smt --text
-     python3 "<skill-dir>/scripts/audit_artifacts.py" bom-cpl --bom "<bom.csv>" --cpl "<cpl.csv>" --gerber "<gerber.zip>" --text
+     python3 "<skill-dir>/scripts/audit_artifacts.py" pcb-audit \
+       --pcb-ref "<tmp/pcb_baseline.json>" --netlist "<tmp/netlist.json>" --cpl "<cpl.csv>" \
+       --allow-symmetric-180 --text
+     python3 "<skill-dir>/scripts/audit_artifacts.py" bom-cpl \
+       --bom "<bom.csv>" --cpl "<cpl.csv>" --gerber "<gerber.zip>" \
+       --pcb-ref "<tmp/pcb_baseline.json>" --allow-symmetric-180 --text
      python3 "<skill-dir>/scripts/audit_artifacts.py" manifest "<release-dir>" --out "<release-dir>/release_manifest.json"
      ```
+     - Pass `--offset-config <offsets.json>` (`{"byDesignator": {...}, "byFootprint": {...}}`) when known footprint-to-SMT vendor zero-angle offsets exist. Without `--pcb-ref`, report `orientationVerification: unverified_no_pcb_baseline` explicitly.
   4. **Multimodal Visual QA**: Export high-res Top/Bottom/Silkscreen 2D + 3D images (saved via `saveFileToFileSystem`) and inspect them visually for clipped silkscreen, reversed connectors, crowded pads, or mechanical collisions.
-  5. **SMT Rotation Watchlist**: Always flag high-risk parts (QFN, SOT-23, diodes, LEDs, polarized caps, USB-C, custom footprints) for mandatory human check in the JLCPCB / 嘉立创 **3D SMT assembly preview** before paying.
+  5. **SMT Rotation Watchlist**: Automated PCB↔CPL matching proves export consistency, **NOT** SMT factory library zero-angle alignment. Always list polarized/multi-pin parts (`manualAssemblyCheckRequired`) for mandatory human confirmation in the JLCPCB / 嘉立创 **3D SMT assembly preview** before paying.

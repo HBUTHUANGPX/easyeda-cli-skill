@@ -15,7 +15,7 @@ description: >-
   installed client's --help and progressive doc queries; never dump a full
   doc namespace into context.
 metadata:
-  skillVersion: "2.0.0"
+  skillVersion: "2.1.0"
   verifiedClientRange: "4.1.70-4.1.128"
 ---
 
@@ -56,7 +56,7 @@ Apply detector output before doing anything else:
    - **Never** pipe CLI stdout directly to early-closing tools (`| head`, `| grep -m1`) — Node/Electron crashes with `EPIPE`. Use `scripts/eda-run.{sh,ps1}` or redirect to a file first.
 2. **Validate Every Layer of `ok` + Wait Barriers**:
    - Check top-level `ok`; for `invoke`, validate business logic inside JS and `throw` on failure; for Source methods (`SCH_Source*`) and `SCH_Document.renderRegion`, check the inner `res.ok`; for `format validate`, check **nested `value.ok`**.
-   - Source writes are asynchronous: await `waitForPersistReady` before disk reads/closing/Git ops, and `waitForAllDocsConsistent` before netlist/DRC/region queries. Wrap batch PCB edits in `PCB_Document.beginCommandGroup` / `commitCommandGroup` / `rollbackCommandGroup` (probe `typeof` at runtime).
+   - Source writes are asynchronous: await `waitForPersistReady` before disk reads/closing/Git ops, and `waitForAllDocsConsistent` before netlist/DRC/region queries. Wrap batch PCB edits in `PCB_Document.beginCommandGroup` (capturing `groupId`) / `commitCommandGroup(groupId)` / `rollbackCommandGroup(groupId)` (probe `typeof` at runtime).
 3. **Strict Session, Filesystem & Financial Safety**:
    - Never close or abort `origin: "user"` sessions. Always filter `session list` by `status !== "closed"` (tolerant if absent on older builds). Always close CLI-opened sessions with `--destroy` (`eda-run cleanup-cli-sessions`).
    - Never run `stop`, `session abort`, or `mode switch` (persists globally to `config.json`) without explicit user approval.
@@ -73,8 +73,8 @@ Apply detector output before doing anything else:
 | User Task | Load Reference(s) | Helper Script(s) |
 | :--- | :--- | :--- |
 | CLI/API debugging, Source barriers, PCB alpha, async jobs, Chinese→English search terms | `references/api-and-runtime.md` | `scripts/eda-run.{sh,ps1}` |
-| Part search (LCSC Basic/Extended), schematic capture, wiring, overlap check, ERC/netlist | `references/schematic-and-parts.md` | `scripts/eda-run.{sh,ps1}`, `scripts/audit_artifacts.py netlist` |
-| ECO to PCB, JLC stackup/DRC, placement, routing, pour, 4-Gate sign-off, Visual QA, Gerber/BOM/CPL | `references/pcb-and-manufacturing.md` | `scripts/eda-run.{sh,ps1}`, `scripts/audit_artifacts.py` (`bom-cpl`, `gerber`, `manifest`) |
+| Part search (LCSC Basic/Extended), schematic capture, wiring, overlap check, ERC/netlist | `references/schematic-and-parts.md` | `scripts/eda-run.{sh,ps1}`, `scripts/audit_artifacts.py` (`netlist`, `component-integrity`) |
+| ECO to PCB, JLC stackup/DRC, placement, routing, pour, 4-Gate sign-off, Visual QA, Gerber/BOM/CPL | `references/pcb-and-manufacturing.md` | `scripts/eda-run.{sh,ps1}`, `scripts/audit_artifacts.py` (`bom-cpl`, `pcb-audit`, `gerber`, `manifest`) |
 | `.eprj3` Git/LFS, two-way sync, `format validate`, snapshots, legacy audit, ECO diff, MCU pinmap | `references/project-git-and-workflow.md` | `scripts/eda-run.{sh,ps1} validate`, `scripts/audit_artifacts.py` (`diff`, `pinmap`) |
 | MCP server setup (`stdio`/`http`), CLI vs MCP choice, extensions (`doc external`), sibling EasyEDA skills | `references/mcp-and-ecosystem.md` | `scripts/detect-easyeda-cli.{sh,ps1}` |
 | Step-by-step end-to-end playbooks (R1–R8) | `references/recipes.md` | All scripts above as needed |
@@ -85,7 +85,7 @@ Apply detector output before doing anything else:
   - `scripts/detect-easyeda-cli.{sh,ps1,cmd}` — cross-platform client detection, `--doctor` bridge/mode/roots/layout health check, advisory `minVersionGates`.
   - `scripts/eda-run.{sh,ps1}` — EPIPE-safe `exec`, `--code-file` `invoke` (UTF-8 & Win32-quoted on Windows), recursive `.eprj3` `validate` (checks nested `value.ok`), safe `cleanup-cli-sessions`.
 - **Tier 1 (Optional Python 3.8+ Stdlib Only — Zero `pip` Packages)**:
-  - `scripts/audit_artifacts.py` — offline deterministic verification: `netlist`, `bom-cpl`, `gerber`, `diff`, `pinmap`, `manifest`. If Python 3 is unavailable, use the native in-editor (`SYS_Tool.netlistComparison`) and PowerShell/shell fallbacks noted in the references.
+  - `scripts/audit_artifacts.py` — offline deterministic verification: `netlist`, `bom-cpl`, `pcb-audit`, `component-integrity`, `gerber`, `diff`, `pinmap`, `manifest`. If Python 3 is unavailable, use the native in-editor (`SYS_Tool.netlistComparison`) and PowerShell/shell fallbacks noted in the references.
 
 ## 5. Required Completion Report
 

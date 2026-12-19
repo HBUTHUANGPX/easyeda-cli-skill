@@ -5,12 +5,14 @@ for EasyEDA Pro / JLCEDA Pro workflows.
 
 Zero third-party packages required.
 Subcommands:
-  netlist   Semantic audit of EasyEDA JSON / Protel2 .net / canonical JSON netlists
-  bom-cpl   Cross-check BOM + Pick-and-Place CSV/TSV (UTF-16LE/UTF-8/GB18030, CN/EN)
-  gerber    Verify Gerber ZIP/dir layers, drills, and board outline dimensions (MM/INCH)
-  diff      Semantic hardware diff across .eprj3 V3 logs (handles |||, multi-DOCHEAD, ATTR join)
-  pinmap    Export MCU pin assignments to JSON, C header (board_pins.h), or Markdown
-  manifest  Generate deterministic SHA256 release_manifest.json for a release folder
+  netlist              Semantic audit of EasyEDA JSON (pinInfoMap / pins), Protel2 .net, or canonical JSON
+  bom-cpl              Strict BOM + CPL cross-check (UTF-16LE/UTF-8/GB18030, optional --pcb-ref orientation check)
+  pcb-audit            Verify Schematic<->PCB pad-net parity and PCB<->CPL position/layer/orientation baseline
+  component-integrity  Pre/post Source update check preventing silent Device/Symbol/Footprint/LCSC/net loss
+  gerber               Verify Gerber ZIP/dir layers, drills, and board outline dimensions (MM/INCH)
+  diff                 Semantic hardware diff across .eprj3 V3 logs (handles |||, multi-DOCHEAD, ATTR join)
+  pinmap               Export MCU pin assignments to JSON, C header (board_pins.h), or Markdown
+  manifest             Generate deterministic SHA256 release_manifest.json for a release folder
 """
 
 from __future__ import annotations
@@ -21,12 +23,12 @@ import difflib
 import hashlib
 import io
 import json
-import os
+import math
 import re
 import sys
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 MAX_ZIP_MEMBER_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap against zip bombs
 
@@ -58,24 +60,33 @@ def read_text_auto(path: Path) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def read_eda_table(path: Path) -> Tuple[List[str], List[Dict[str, str]]]:
-    """Read EasyEDA Pro BOM/CPL CSV/TSV (often UTF-16LE + TAB despite .csv extension)."""
+def read_eda_table(path: Path) -> Tuple[List[str], List[Tuple[int, Dict[str, str]]]]:
+    """
+    Read EasyEDA Pro BOM/CPL CSV/TSV (often UTF-16LE + TAB despite .csv extension).
+    Returns (headers, [(1_based_row_num, row_dict), ...]).
+    """
     text = read_text_auto(path)
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    if not lines:
+    raw_lines = text.splitlines()
+    non_empty: List[Tuple[int, str]] = [(idx + 1, ln) for idx, ln in enumerate(raw_lines) if ln.strip()]
+    if not non_empty:
         return [], []
-    header_line = lines[0]
+    header_line = non_empty[0][1]
     counts = {d: header_line.count(d) for d in ("\t", ",", ";")}
     delim = max(counts, key=counts.get)
     if counts[delim] == 0:
         delim = ","
-    reader = csv.DictReader(io.StringIO("\n".join(lines)), delimiter=delim)
-    headers = [h.strip() for h in (reader.fieldnames or []) if h is not None]
-    rows: List[Dict[str, str]] = []
-    for raw_row in reader:
-        clean = {(k.strip() if k else ""): (v.strip() if isinstance(v, str) else "") for k, v in raw_row.items()}
+    header_fields = next(csv.reader([header_line], delimiter=delim))
+    headers = [h.strip() for h in header_fields]
+    rows: List[Tuple[int, Dict[str, str]]] = []
+    for row_num, line in non_empty[1:]:
+        vals = next(csv.reader([line], delimiter=delim))
+        clean: Dict[str, str] = {}
+        for i, h in enumerate(headers):
+            if not h:
+                continue
+            clean[h] = vals[i].strip() if i < len(vals) else ""
         if any(clean.values()):
-            rows.append(clean)
+            rows.append((row_num, clean))
     return headers, rows
 
 
@@ -90,9 +101,11 @@ def pick_col(headers: Sequence[str], patterns: Sequence[str]) -> Optional[str]:
 
 
 def parse_length_mm(raw: str, header_name: str = "") -> Optional[float]:
-    if not raw:
+    if raw is None:
         return None
-    s = raw.strip().lower()
+    s = str(raw).strip().lower()
+    if not s:
+        return None
     factor = 1.0
     if s.endswith("mil"):
         factor = 0.0254
@@ -100,28 +113,64 @@ def parse_length_mm(raw: str, header_name: str = "") -> Optional[float]:
     elif s.endswith("mm"):
         factor = 1.0
         s = s[:-2].strip()
-    elif s.endswith("in") or s.endswith("inch"):
+    elif s.endswith("inch"):
         factor = 25.4
-        s = re.sub(r"(inch|in)$", "", s).strip()
+        s = s[:-4].strip()
+    elif s.endswith("in"):
+        factor = 25.4
+        s = s[:-2].strip()
     elif "mil" in header_name.lower():
         factor = 0.0254
+    elif re.search(r"\b(in|inch)\b", header_name.lower()):
+        factor = 25.4
     try:
-        return float(s) * factor
+        val = float(s)
     except ValueError:
         return None
+    if not math.isfinite(val):
+        return None
+    return val * factor
+
+
+def parse_rotation_deg(raw: str) -> Optional[float]:
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if not s:
+        return None
+    s = re.sub(r"(°|deg|degrees?)$", "", s).strip()
+    if not s:
+        return None
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    if not math.isfinite(val):
+        return None
+    return val
 
 
 def normalize_layer(raw: str) -> str:
-    s = raw.strip().lower()
-    if s in ("t", "top", "toplayer", "top layer", "顶层", "正面", "f.cu"):
+    s = str(raw or "").strip().lower()
+    if s in ("t", "top", "toplayer", "top layer", "顶层", "正面", "f.cu", "1"):
         return "top"
-    if s in ("b", "bot", "bottom", "bottomlayer", "bottom layer", "底层", "背面", "b.cu"):
+    if s in ("b", "bot", "bottom", "bottomlayer", "bottom layer", "底层", "背面", "b.cu", "2"):
         return "bottom"
     return s or "unknown"
 
 
 def split_designators(raw: str) -> List[str]:
     return [tok.strip() for tok in re.split(r"[,，;\s]+", raw.strip()) if tok.strip()]
+
+
+def natural_pin_sort_key(pin: str) -> Tuple[int, int, str]:
+    p = str(pin or "").strip()
+    if p.isdigit():
+        return (0, int(p), "")
+    m = re.match(r"^([A-Za-z]+)(\d+)$", p)
+    if m:
+        return (1, int(m.group(2)), m.group(1).upper())
+    return (2, 0, p.upper())
 
 
 # --------------------------------------------------------------- netlists ---
@@ -132,6 +181,7 @@ POWER_NET_RX = re.compile(
 )
 GND_NET_RX = re.compile(r"^(GND|AGND|DGND|PGND|SGND|VSS|AVSS|DVSS|EARTH|PE|0V)(_.*)?$", re.IGNORECASE)
 AUTO_NET_RX = re.compile(r"^(\$?\d*N\d+|Net-\(.*\)|UNCONNECTED.*)$", re.IGNORECASE)
+UNCONNECTED_NET_VALUES = {"", "nc", "n/c", "no_connect", "noconnect", "unconnected"}
 COMPLEMENT_SUFFIXES = [
     ("_DP", "_DM"), ("_P", "_N"), ("_POS", "_NEG"), ("_H", "_L"), ("_HI", "_LO"),
     ("+", "-"), ("_TX", "_RX"), ("TXD", "RXD"), ("_IN", "_OUT"), ("_SDA", "_SCL"),
@@ -149,59 +199,127 @@ def _is_complementary_pair(a: str, b: str) -> bool:
     if _normalize_indexed(ua) == _normalize_indexed(ub):
         return True  # e.g. GPIO0 vs GPIO1, CAN1_TX vs CAN2_TX, D0 vs D1
     for s1, s2 in COMPLEMENT_SUFFIXES:
-        if (ua.endswith(s1) and ub.endswith(s2) and ua[:-len(s1)] == ub[:-len(s2)]) or (
-            ua.endswith(s2) and ub.endswith(s1) and ua[:-len(s2)] == ub[:-len(s1)]
+        if (ua.endswith(s1) and ub.endswith(s2) and ua[: -len(s1)] == ub[: -len(s2)]) or (
+            ua.endswith(s2) and ub.endswith(s1) and ua[: -len(s2)] == ub[: -len(s1)]
         ):
             return True
     return False
 
 
+def _is_unconnected_net(net_name: Optional[str]) -> bool:
+    if net_name is None:
+        return True
+    return str(net_name).strip().lower() in UNCONNECTED_NET_VALUES
+
+
 def parse_netlist(path: Path) -> Dict[str, Any]:
     """
-    Parse EasyEDA Pro JSON (components[].pins), Protel2 .net, or canonical JSON
-    into {format, components: {des: {...}}, nets: {net: [{designator, pin, pinName}]}}.
+    Parse EasyEDA Pro JSON (native components.*.pinInfoMap AND legacy components.*.pins),
+    Protel2 .net, or canonical JSON into:
+      {
+        format, components, nets,
+        parsedPinCount, connectedPinCount, unconnectedPinCount,
+        skippedComponentCount, skippedEntryCount, parseErrors
+      }
     """
     text = read_text_auto(path).strip()
     components: Dict[str, Dict[str, Any]] = {}
     nets: Dict[str, List[Dict[str, str]]] = {}
+    parsed_pins = 0
+    connected_pins = 0
+    unconnected_pins = 0
+    skipped_components = 0
+    skipped_entries = 0
+    parse_errors: List[str] = []
 
     if text.startswith("{"):
         data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError(f"Netlist JSON root must be an object in {path}")
+
         # Format A: Canonical JSON {components, nets}
         if isinstance(data.get("nets"), dict):
             fmt = "canonical-json"
             raw_comps = data.get("components")
             if isinstance(raw_comps, dict):
                 for des, info in raw_comps.items():
-                    components[des] = info if isinstance(info, dict) else {"value": str(info)}
+                    components[str(des)] = info if isinstance(info, dict) else {"value": str(info)}
             elif isinstance(raw_comps, list):
-                for c in raw_comps:
+                for idx, c in enumerate(raw_comps):
                     if isinstance(c, dict) and c.get("designator"):
                         components[str(c["designator"])] = c
+                    else:
+                        skipped_components += 1
+                        parse_errors.append(f"Canonical component entry #{idx} missing designator")
+            elif raw_comps is not None:
+                skipped_components += 1
+                parse_errors.append("Canonical components field has unsupported type")
+
             for net_name, pins in data["nets"].items():
                 if not isinstance(pins, list):
+                    skipped_entries += 1
+                    parse_errors.append(f"Canonical net '{net_name}' pin list is not an array")
                     continue
-                entries = []
+                entries: List[Dict[str, str]] = []
                 for p in pins:
                     if isinstance(p, dict):
-                        des = str(p.get("designator") or p.get("component") or "")
-                        pin = str(p.get("pin") or p.get("pinNumber") or "")
-                        pname = str(p.get("pinName") or p.get("name") or "")
-                        if des:
-                            entries.append({"designator": des, "pin": pin, "pinName": pname})
+                        des = str(p.get("designator") or p.get("component") or "").strip()
+                        pin = str(p.get("pin") or p.get("pinNumber") or p.get("number") or "").strip()
+                        pname = str(p.get("pinName") or p.get("name") or "").strip()
+                        if not des or not pin:
+                            skipped_entries += 1
+                            parse_errors.append(f"Canonical net '{net_name}' has malformed pin entry: {p}")
+                            continue
+                        entries.append({"designator": des, "pin": pin, "pinName": pname})
+                        components.setdefault(des, {"designator": des})
+                        parsed_pins += 1
+                        if _is_unconnected_net(net_name):
+                            unconnected_pins += 1
+                        else:
+                            connected_pins += 1
                     elif isinstance(p, str) and "-" in p:
-                        des, pin = p.split("-", 1)
+                        des, pin = p.rsplit("-", 1)
+                        des, pin = des.strip(), pin.strip()
+                        if not des or not pin:
+                            skipped_entries += 1
+                            continue
                         entries.append({"designator": des, "pin": pin, "pinName": ""})
-                nets[str(net_name)] = entries
-            return {"format": fmt, "components": components, "nets": nets}
+                        components.setdefault(des, {"designator": des})
+                        parsed_pins += 1
+                        if _is_unconnected_net(net_name):
+                            unconnected_pins += 1
+                        else:
+                            connected_pins += 1
+                    else:
+                        skipped_entries += 1
+                        parse_errors.append(f"Canonical net '{net_name}' has unrecognized entry: {p}")
+                if not _is_unconnected_net(net_name):
+                    nets[str(net_name).strip()] = entries
 
-        # Format B: EasyEDA Pro JLCEDA/EasyEDA JSON ({components: {id: {props, pins}} or [...]})
+            return {
+                "format": fmt,
+                "components": components,
+                "nets": nets,
+                "parsedPinCount": parsed_pins,
+                "connectedPinCount": connected_pins,
+                "unconnectedPinCount": unconnected_pins,
+                "skippedComponentCount": skipped_components,
+                "skippedEntryCount": skipped_entries,
+                "parseErrors": parse_errors,
+            }
+
+        # Format B: EasyEDA Pro JLCEDA / EasyEDA JSON (components.*.pinInfoMap AND/OR components.*.pins)
         raw_comps = data.get("components")
         if raw_comps is not None:
+            if not isinstance(raw_comps, (dict, list)):
+                raise ValueError(f"Unsupported 'components' container type in {path}")
             fmt = "easyeda-json"
-            items = raw_comps.values() if isinstance(raw_comps, dict) else raw_comps
-            for c in items:
+            items = list(raw_comps.items()) if isinstance(raw_comps, dict) else list(enumerate(raw_comps))
+
+            for comp_key, c in items:
                 if not isinstance(c, dict):
+                    skipped_components += 1
+                    parse_errors.append(f"Component '{comp_key}' is not an object")
                     continue
                 props = c.get("props") if isinstance(c.get("props"), dict) else c
                 des = str(
@@ -212,40 +330,105 @@ def parse_netlist(path: Path) -> Dict[str, Any]:
                     or ""
                 ).strip()
                 if not des:
+                    skipped_components += 1
+                    parse_errors.append(f"Component '{comp_key}' missing Designator")
                     continue
                 components[des] = {
                     "designator": des,
                     "value": str(props.get("Value") or props.get("Name") or props.get("value") or ""),
                     "footprint": str(props.get("Footprint") or props.get("footprint") or ""),
                     "lcsc": str(props.get("Supplier Part") or props.get("LCSC") or props.get("lcsc") or ""),
+                    "device": str(props.get("Device") or props.get("device") or ""),
+                    "symbol": str(props.get("Symbol") or props.get("symbol") or ""),
                 }
-                pins = c.get("pins")
-                if isinstance(pins, dict):
-                    for pin_num, pin_val in pins.items():
-                        if isinstance(pin_val, dict):
-                            net_name = str(pin_val.get("net") or pin_val.get("netName") or "").strip()
-                            pname = str(pin_val.get("name") or pin_val.get("pinName") or "").strip()
-                        else:
-                            net_name = str(pin_val or "").strip()
-                            pname = ""
-                        if net_name:
-                            nets.setdefault(net_name, []).append(
-                                {"designator": des, "pin": str(pin_num), "pinName": pname}
-                            )
-                elif isinstance(pins, list):
-                    for p in pins:
-                        if not isinstance(p, dict):
-                            continue
-                        net_name = str(p.get("net") or p.get("netName") or "").strip()
-                        if net_name:
-                            nets.setdefault(net_name, []).append(
-                                {
-                                    "designator": des,
-                                    "pin": str(p.get("number") or p.get("pin") or ""),
-                                    "pinName": str(p.get("name") or p.get("pinName") or ""),
-                                }
-                            )
-            return {"format": fmt, "components": components, "nets": nets}
+
+                # Support native v4.1.x `pinInfoMap` AND legacy `pins` (including mixed files)
+                has_pin_info = "pinInfoMap" in c and c["pinInfoMap"] is not None
+                has_pins = "pins" in c and c["pins"] is not None
+                if not has_pin_info and not has_pins:
+                    skipped_entries += 1
+                    parse_errors.append(f"Component '{des}' has neither 'pinInfoMap' nor 'pins'")
+                    continue
+
+                pin_sources: List[Tuple[str, Any]] = []
+                if has_pin_info:
+                    pin_sources.append(("pinInfoMap", c["pinInfoMap"]))
+                elif has_pins:
+                    pin_sources.append(("pins", c["pins"]))
+
+                for src_name, pin_container in pin_sources:
+                    if isinstance(pin_container, dict):
+                        for pin_key, pin_val in pin_container.items():
+                            if isinstance(pin_val, dict):
+                                pin_num = str(
+                                    pin_val.get("number")
+                                    if pin_val.get("number") not in (None, "")
+                                    else (pin_val.get("pin") if pin_val.get("pin") not in (None, "") else pin_key)
+                                ).strip()
+                                pname = str(pin_val.get("name") or pin_val.get("pinName") or "").strip()
+                                net_raw = pin_val.get("net") if "net" in pin_val else pin_val.get("netName")
+                                net_name = "" if net_raw is None else str(net_raw).strip()
+                            elif isinstance(pin_val, str) or pin_val is None:
+                                pin_num = str(pin_key).strip()
+                                pname = ""
+                                net_name = "" if pin_val is None else pin_val.strip()
+                            else:
+                                skipped_entries += 1
+                                parse_errors.append(f"Component '{des}' {src_name}['{pin_key}'] has unsupported type")
+                                continue
+                            if not pin_num:
+                                skipped_entries += 1
+                                parse_errors.append(f"Component '{des}' {src_name} entry missing pin number")
+                                continue
+                            parsed_pins += 1
+                            if _is_unconnected_net(net_name):
+                                unconnected_pins += 1
+                            else:
+                                connected_pins += 1
+                                nets.setdefault(net_name, []).append(
+                                    {"designator": des, "pin": pin_num, "pinName": pname}
+                                )
+                    elif isinstance(pin_container, list):
+                        for pidx, p in enumerate(pin_container):
+                            if not isinstance(p, dict):
+                                skipped_entries += 1
+                                parse_errors.append(f"Component '{des}' {src_name}[{pidx}] is not an object")
+                                continue
+                            pin_num = str(
+                                p.get("number") if p.get("number") not in (None, "") else (p.get("pin") or "")
+                            ).strip()
+                            pname = str(p.get("name") or p.get("pinName") or "").strip()
+                            net_raw = p.get("net") if "net" in p else p.get("netName")
+                            net_name = "" if net_raw is None else str(net_raw).strip()
+                            if not pin_num:
+                                skipped_entries += 1
+                                parse_errors.append(f"Component '{des}' {src_name}[{pidx}] missing pin number")
+                                continue
+                            parsed_pins += 1
+                            if _is_unconnected_net(net_name):
+                                unconnected_pins += 1
+                            else:
+                                connected_pins += 1
+                                nets.setdefault(net_name, []).append(
+                                    {"designator": des, "pin": pin_num, "pinName": pname}
+                                )
+                    else:
+                        skipped_entries += 1
+                        parse_errors.append(f"Component '{des}' field '{src_name}' must be an object or array")
+
+            return {
+                "format": fmt,
+                "components": components,
+                "nets": nets,
+                "parsedPinCount": parsed_pins,
+                "connectedPinCount": connected_pins,
+                "unconnectedPinCount": unconnected_pins,
+                "skippedComponentCount": skipped_components,
+                "skippedEntryCount": skipped_entries,
+                "parseErrors": parse_errors,
+            }
+
+        raise ValueError(f"Unsupported JSON netlist structure in {path} (expected 'components' or 'nets')")
 
     # Format C: Protel2 / Altium bracketed netlist ([comp] ... (net ...))
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -271,16 +454,34 @@ def parse_netlist(path: Path) -> Dict[str, Any]:
                 block.append(lines[i])
                 i += 1
             if block:
-                net_name = block[0]
-                pins_list = nets.setdefault(net_name, [])
+                net_name = block[0].strip()
                 for entry in block[1:]:
                     tok = entry.split()[0]
                     if "-" in tok:
                         des, pin = tok.rsplit("-", 1)
-                        pins_list.append({"designator": des, "pin": pin, "pinName": ""})
+                        parsed_pins += 1
+                        if _is_unconnected_net(net_name):
+                            unconnected_pins += 1
+                        else:
+                            connected_pins += 1
+                            nets.setdefault(net_name, []).append({"designator": des, "pin": pin, "pinName": ""})
+                    else:
+                        skipped_entries += 1
+                        parse_errors.append(f"Protel2 net '{net_name}' has malformed entry '{entry}'")
         i += 1
+
     if components or nets:
-        return {"format": "protel2", "components": components, "nets": nets}
+        return {
+            "format": "protel2",
+            "components": components,
+            "nets": nets,
+            "parsedPinCount": parsed_pins,
+            "connectedPinCount": connected_pins,
+            "unconnectedPinCount": unconnected_pins,
+            "skippedComponentCount": skipped_components,
+            "skippedEntryCount": skipped_entries,
+            "parseErrors": parse_errors,
+        }
     raise ValueError(f"Unrecognized netlist format in {path}")
 
 
@@ -289,13 +490,43 @@ def cmd_netlist(args: argparse.Namespace) -> int:
     nets: Dict[str, List[Dict[str, str]]] = parsed["nets"]
     fails: List[Dict[str, Any]] = []
     warns: List[Dict[str, Any]] = []
+    exempted_mech = False
+
+    if parsed["skippedComponentCount"] > 0 or parsed["skippedEntryCount"] > 0 or parsed["parseErrors"]:
+        fails.append(
+            {
+                "code": "PARTIAL_PARSE_FAILURE",
+                "skippedComponentCount": parsed["skippedComponentCount"],
+                "skippedEntryCount": parsed["skippedEntryCount"],
+                "details": parsed["parseErrors"][:20],
+            }
+        )
+
+    if len(parsed["components"]) > 0 and len(nets) == 0:
+        if args.allow_mechanical_only:
+            exempted_mech = True
+            warns.append(
+                {
+                    "code": "ZERO_VALID_NETS_EXEMPTED",
+                    "message": "Design has components but 0 nets; exempted via --allow-mechanical-only",
+                }
+            )
+        else:
+            fails.append(
+                {
+                    "code": "ZERO_VALID_NETS",
+                    "message": (
+                        f"Parsed {len(parsed['components'])} component(s) but 0 valid nets "
+                        "(check netlist schema/pinInfoMap or pass --allow-mechanical-only for pure mechanical boards)"
+                    ),
+                }
+            )
 
     named_nets: List[str] = []
     for net_name, pins in sorted(nets.items()):
         if not AUTO_NET_RX.match(net_name):
             named_nets.append(net_name)
 
-        # Single-pin net check
         if len(pins) == 1:
             des = pins[0]["designator"]
             if re.match(r"^(TP|MH|H|FID|NT)\d*", des, re.IGNORECASE):
@@ -305,11 +536,9 @@ def cmd_netlist(args: argparse.Namespace) -> int:
             else:
                 fails.append({"code": "SINGLE_PIN_NAMED_NET", "net": net_name, "pin": pins[0]})
 
-        # Power/GND short heuristic (same net name matching both? check multi-rail merge)
         if POWER_NET_RX.match(net_name) and GND_NET_RX.match(net_name):
             fails.append({"code": "POWER_GND_SHORT_NAME", "net": net_name})
 
-    # Fuzzy typo detection among named nets (excluding bus indices & complementary pairs)
     for idx, a in enumerate(named_nets):
         for b in named_nets[idx + 1 :]:
             if a.upper() == b.upper():
@@ -330,6 +559,12 @@ def cmd_netlist(args: argparse.Namespace) -> int:
         "format": parsed["format"],
         "componentCount": len(parsed["components"]),
         "netCount": len(nets),
+        "parsedPinCount": parsed["parsedPinCount"],
+        "connectedPinCount": parsed["connectedPinCount"],
+        "unconnectedPinCount": parsed["unconnectedPinCount"],
+        "skippedComponentCount": parsed["skippedComponentCount"],
+        "skippedEntryCount": parsed["skippedEntryCount"],
+        "exemptedMechanicalOnly": exempted_mech,
         "failCount": len(fails),
         "warnCount": len(warns),
         "fails": fails,
@@ -337,7 +572,13 @@ def cmd_netlist(args: argparse.Namespace) -> int:
     }
     text_lines = [
         f"Netlist Audit ({parsed['format']}): {'PASS' if ok else 'FAIL'}",
-        f"  Components: {len(parsed['components'])}, Nets: {len(nets)}, Fails: {len(fails)}, Warnings: {len(warns)}",
+        (
+            f"  Components: {len(parsed['components'])}, Nets: {len(nets)}, "
+            f"ParsedPins: {parsed['parsedPinCount']} (connected={parsed['connectedPinCount']}, "
+            f"unconnected={parsed['unconnectedPinCount']}), "
+            f"Skipped: comp={parsed['skippedComponentCount']}/entry={parsed['skippedEntryCount']}"
+        ),
+        f"  Fails: {len(fails)}, Warnings: {len(warns)}",
     ]
     for f in fails:
         text_lines.append(f"  [FAIL] {f}")
@@ -364,12 +605,10 @@ LAYER_RULES: List[Tuple[str, List[str], List[str]]] = [
 
 def _classify_gerber_member(name: str, head_text: str) -> Optional[str]:
     low = name.lower()
-    # Inner copper layers G1..G4 / InnerLayerN / InN_Cu
     m_in = re.search(r"(\.g([1-9]\d*)$|innerlayer([1-9]\d*)|in([1-9]\d*)[_.-]?cu)", low)
     if m_in:
         idx = m_in.group(2) or m_in.group(3) or m_in.group(4)
         return f"inner_copper_{idx}"
-    # Check X2 %TF.FileFunction,...*%
     ff_match = re.search(r"%TF\.FileFunction,([^*]+)\*%", head_text, re.IGNORECASE)
     ff = ff_match.group(1).lower() if ff_match else ""
     if ff:
@@ -378,7 +617,6 @@ def _classify_gerber_member(name: str, head_text: str) -> Optional[str]:
             return f"inner_copper_{int(m_ff_in.group(1)) - 1}"
     for key, name_pats, ff_pats in LAYER_RULES:
         if any(re.search(p, low) for p in name_pats):
-            # Avoid false match on README.txt as drill
             if key == "drill" and low.endswith(".txt") and "drill" not in low and "M48" not in head_text:
                 continue
             return key
@@ -388,8 +626,7 @@ def _classify_gerber_member(name: str, head_text: str) -> Optional[str]:
 
 
 def _parse_gerber_bbox_mm(text: str) -> Optional[Dict[str, float]]:
-    """Parse Gerber outline coordinates supporting %MOIN/%MOMM, %FS[LT][AI], and modal X/Y."""
-    unit_scale = 1.0  # mm
+    unit_scale = 1.0
     if re.search(r"%MOIN\*%", text):
         unit_scale = 25.4
     elif re.search(r"%MOMM\*%", text):
@@ -405,7 +642,7 @@ def _parse_gerber_bbox_mm(text: str) -> Optional[Dict[str, float]]:
         digits = raw.lstrip("+-")
         if zero_mode == "T":
             digits = digits.ljust(int_d + dec_d, "0")
-        return sign * (int(digits) / (10 ** dec_d)) * unit_scale
+        return sign * (int(digits) / (10**dec_d)) * unit_scale
 
     xs: List[float] = []
     ys: List[float] = []
@@ -483,16 +720,11 @@ def _inspect_gerber(path: Path, layers: int, smt: bool) -> Dict[str, Any]:
     required = ["top_copper", "bottom_copper", "top_mask", "bottom_mask", "outline", "drill"]
     for idx in range(1, max(0, layers - 2) + 1):
         required.append(f"inner_copper_{idx}")
-    if smt:
-        required.extend(["top_paste", "bottom_paste"])
 
     fails: List[str] = []
     warns: List[str] = []
     for req in required:
         if req not in found:
-            if req in ("top_paste", "bottom_paste"):
-                # For single-sided SMT, one paste layer is sufficient; warn if missing one, fail only if BOTH missing
-                continue
             fails.append(f"Missing required Gerber layer: {req}")
 
     if smt:
@@ -541,7 +773,9 @@ def cmd_gerber(args: argparse.Namespace) -> int:
     ]
     if res["outlineBBox"]:
         b = res["outlineBBox"]
-        text_lines.append(f"  Outline: {b['widthMm']} x {b['heightMm']} mm (bbox {b['xminMm']}..{b['xmaxMm']}, {b['yminMm']}..{b['ymaxMm']})")
+        text_lines.append(
+            f"  Outline: {b['widthMm']} x {b['heightMm']} mm (bbox {b['xminMm']}..{b['xmaxMm']}, {b['yminMm']}..{b['ymaxMm']})"
+        )
     for f in res["fails"]:
         text_lines.append(f"  [FAIL] {f}")
     for w in res["warnings"]:
@@ -549,7 +783,7 @@ def cmd_gerber(args: argparse.Namespace) -> int:
     return emit(res, args.text, text_lines)
 
 
-# -------------------------------------------------------------- bom-cpl -----
+# ---------------------------------------------- PCB baseline & CPL helpers ---
 
 MECH_REF_RX = re.compile(r"^(H|MH|FID|TP|LOGO|QR|NT|SHIELD|MOUNT)\d*", re.IGNORECASE)
 DNP_VAL_RX = re.compile(r"^(DNP|DNI|NC|NM|NO[\s_-]?POP|不贴|空贴)$", re.IGNORECASE)
@@ -558,11 +792,467 @@ ROTATION_WATCH_FP_RX = re.compile(
     r"(QFN|DFN|BGA|SOT-?23|SOT-?223|SOT-?89|SOD|SMA|SMB|SMC|LED|QFP|LQFP|TQFP|TSSOP|SSOP|SOIC|SOP|USB|TYPE-?C|ELEC|TANT)",
     re.IGNORECASE,
 )
+SYMMETRIC_PASSIVE_REF_RX = re.compile(r"^(R|RN|C|L|FB|F)\d+$", re.IGNORECASE)
+SYMMETRIC_PASSIVE_FP_RX = re.compile(r"(^|[_-])([RCL]?)(0201|0402|0603|0805|1206|1210)\b", re.IGNORECASE)
+POLARIZED_FP_RX = re.compile(r"(ELEC|TANT|POL|LED|DIODE|SOD|SMA|SMB|SMC|SOT|QFN|QFP|SOIC|USB)", re.IGNORECASE)
+
+
+def _norm_deg_360(deg: float) -> float:
+    return deg % 360.0
+
+
+def _angular_diff_deg(a: float, b: float, modulo: float = 360.0) -> float:
+    d = abs((a - b) % modulo)
+    return min(d, modulo - d)
+
+
+def _load_pcb_baseline(path: Path) -> Dict[str, Any]:
+    raw = json.loads(read_text_auto(path))
+    if not isinstance(raw, dict):
+        raise ValueError(f"PCB baseline must be a JSON object: {path}")
+    unit = str(raw.get("unit") or "mm").strip().lower()
+    scale = 0.0254 if unit == "mil" else (25.4 if unit in ("in", "inch") else 1.0)
+    origin = raw.get("origin") if isinstance(raw.get("origin"), dict) else {}
+    ox = float(origin.get("x") or 0.0) * scale
+    oy = float(origin.get("y") or 0.0) * scale
+    bottom_mirror = str(raw.get("bottomMirrorConvention") or "none").strip().lower()
+    center_mode = str(raw.get("centerMode") or "component_origin").strip().lower()
+
+    raw_comps = raw.get("components")
+    if isinstance(raw_comps, dict):
+        comp_iter = [
+            ({**v, "designator": v.get("designator") or k} if isinstance(v, dict) else {"designator": k})
+            for k, v in raw_comps.items()
+        ]
+    elif isinstance(raw_comps, list):
+        comp_iter = [c for c in raw_comps if isinstance(c, dict)]
+    else:
+        raise ValueError(f"PCB baseline missing 'components' list/object: {path}")
+
+    comps: Dict[str, Dict[str, Any]] = {}
+    for c in comp_iter:
+        des = str(c.get("designator") or "").strip()
+        if not des:
+            continue
+        x_val = c.get("x")
+        y_val = c.get("y")
+        rot_val = c.get("rotation")
+        x_mm = (float(x_val) * scale - ox) if x_val is not None else None
+        y_mm = (float(y_val) * scale - oy) if y_val is not None else None
+        rot_deg = float(rot_val) if rot_val is not None else None
+        pads_raw = c.get("pads") if isinstance(c.get("pads"), list) else []
+        pads: List[Dict[str, Any]] = []
+        for p in pads_raw:
+            if not isinstance(p, dict):
+                continue
+            pnum = str(p.get("pad") if p.get("pad") not in (None, "") else (p.get("number") or "")).strip()
+            pnet = "" if p.get("net") is None else str(p.get("net")).strip()
+            ptype = str(p.get("type") or "smd").strip().lower()
+            pads.append({"pad": pnum, "net": pnet, "type": ptype})
+
+        comps[des] = {
+            "designator": des,
+            "footprint": str(c.get("footprint") or ""),
+            "layer": normalize_layer(c.get("layer") or "top"),
+            "xMm": x_mm,
+            "yMm": y_mm,
+            "rotationDeg": rot_deg,
+            "mountType": str(c.get("mountType") or "smd").strip().lower(),
+            "polaritySensitive": c.get("polaritySensitive"),
+            "symmetricModulo": c.get("symmetricModulo"),
+            "zeroAngleOffsetDeg": float(c.get("zeroAngleOffsetDeg") or c.get("zeroAngleOffset") or 0.0),
+            "pads": pads,
+        }
+    return {
+        "unit": unit,
+        "originMm": {"x": ox, "y": oy},
+        "centerMode": center_mode,
+        "bottomMirrorConvention": bottom_mirror,
+        "components": comps,
+    }
+
+
+def _load_offset_config(path: Optional[str]) -> Dict[str, Dict[str, float]]:
+    if not path:
+        return {"byDesignator": {}, "byFootprint": {}}
+    d = json.loads(read_text_auto(Path(path)))
+    return {
+        "byDesignator": {str(k): float(v) for k, v in (d.get("byDesignator") or {}).items()},
+        "byFootprint": {str(k): float(v) for k, v in (d.get("byFootprint") or {}).items()},
+    }
+
+
+def _is_symmetric_180_exempt(comp: Dict[str, Any], allow_sym: bool) -> bool:
+    if not allow_sym:
+        return False
+    if comp.get("polaritySensitive") is True:
+        return False
+    if comp.get("symmetricModulo") == 180:
+        return True
+    des = comp["designator"]
+    fp = comp.get("footprint", "")
+    if POLARIZED_FP_RX.search(fp):
+        return False
+    return bool(SYMMETRIC_PASSIVE_REF_RX.match(des) and (not fp or SYMMETRIC_PASSIVE_FP_RX.search(fp)))
+
+
+def _compare_pcb_to_cpl(
+    pcb: Dict[str, Any],
+    cpl_parts: Dict[str, Dict[str, Any]],
+    offsets: Dict[str, Dict[str, float]],
+    pos_tol_mm: float,
+    angle_tol_deg: float,
+    allow_sym_180: bool,
+) -> Dict[str, Any]:
+    mismatches: List[Dict[str, Any]] = []
+    skipped_tht_or_mech: List[str] = []
+    manual_confirm: List[Dict[str, Any]] = []
+    checked = 0
+
+    bottom_mirror = pcb["bottomMirrorConvention"]
+    for des, ref_c in sorted(pcb["components"].items()):
+        mtype = ref_c["mountType"]
+        if mtype == "mechanical" or MECH_REF_RX.match(des):
+            skipped_tht_or_mech.append(des)
+            continue
+        if mtype == "tht" and des not in cpl_parts:
+            skipped_tht_or_mech.append(des)
+            continue
+        if des not in cpl_parts:
+            mismatches.append(
+                {
+                    "designator": des,
+                    "field": "presence",
+                    "baselineValue": ref_c["layer"],
+                    "exportedValue": None,
+                    "delta": None,
+                    "reason": f"PCB {mtype} component missing from CPL",
+                }
+            )
+            continue
+
+        exp = cpl_parts[des]
+        checked += 1
+
+        # Layer check
+        if exp["layer"] != ref_c["layer"]:
+            mismatches.append(
+                {
+                    "designator": des,
+                    "field": "layer",
+                    "baselineValue": ref_c["layer"],
+                    "exportedValue": exp["layer"],
+                    "delta": None,
+                    "reason": "Layer mismatch between PCB baseline and CPL",
+                }
+            )
+
+        # Position check
+        if ref_c["xMm"] is not None and exp["xMm"] is not None:
+            dx = round(exp["xMm"] - ref_c["xMm"], 4)
+            if abs(dx) > pos_tol_mm:
+                mismatches.append(
+                    {
+                        "designator": des,
+                        "field": "xMm",
+                        "baselineValue": round(ref_c["xMm"], 4),
+                        "exportedValue": round(exp["xMm"], 4),
+                        "delta": dx,
+                        "reason": f"|dx|={abs(dx):.3f} mm exceeds tolerance {pos_tol_mm} mm",
+                    }
+                )
+        if ref_c["yMm"] is not None and exp["yMm"] is not None:
+            dy = round(exp["yMm"] - ref_c["yMm"], 4)
+            if abs(dy) > pos_tol_mm:
+                mismatches.append(
+                    {
+                        "designator": des,
+                        "field": "yMm",
+                        "baselineValue": round(ref_c["yMm"], 4),
+                        "exportedValue": round(exp["yMm"], 4),
+                        "delta": dy,
+                        "reason": f"|dy|={abs(dy):.3f} mm exceeds tolerance {pos_tol_mm} mm",
+                    }
+                )
+
+        # Rotation check (normalizing bottom mirror + zero-angle offset + optional SMT offset config)
+        if ref_c["rotationDeg"] is not None and exp["rotationDeg"] is not None:
+            base_rot = ref_c["rotationDeg"]
+            if ref_c["layer"] == "bottom":
+                if bottom_mirror == "mirror_180":
+                    base_rot = (180.0 - base_rot) % 360.0
+                elif bottom_mirror == "negate":
+                    base_rot = (-base_rot) % 360.0
+            extra_off = ref_c["zeroAngleOffsetDeg"]
+            extra_off += offsets["byFootprint"].get(ref_c["footprint"], 0.0)
+            extra_off += offsets["byDesignator"].get(des, 0.0)
+            expected_rot = _norm_deg_360(base_rot + extra_off)
+            actual_rot = _norm_deg_360(exp["rotationDeg"])
+
+            modulo = 180.0 if _is_symmetric_180_exempt(ref_c, allow_sym_180) else 360.0
+            ang_delta = round(_angular_diff_deg(actual_rot, expected_rot, modulo=modulo), 4)
+            if ang_delta > angle_tol_deg:
+                mismatches.append(
+                    {
+                        "designator": des,
+                        "field": "rotationDeg",
+                        "baselineValue": round(expected_rot, 3),
+                        "exportedValue": round(actual_rot, 3),
+                        "delta": ang_delta,
+                        "reason": f"Rotation mismatch ({ang_delta}° > {angle_tol_deg}°, modulo={int(modulo)}°)",
+                    }
+                )
+
+        if ref_c.get("polaritySensitive") is True or ROTATION_WATCH_FP_RX.search(ref_c["footprint"]) or re.match(
+            r"^(U|D|LED|Q|J)\d+", des, re.IGNORECASE
+        ):
+            manual_confirm.append(
+                {
+                    "designator": des,
+                    "footprint": ref_c["footprint"],
+                    "layer": ref_c["layer"],
+                    "exportedRotationDeg": exp["rotationDeg"],
+                    "note": "Confirm pin-1 / polarity in SMT factory 3D preview (automated PCB<->CPL check cannot verify vendor library 0-deg reference)",
+                }
+            )
+
+    # Extra CPL entries not present in PCB baseline
+    for des in sorted(set(cpl_parts) - set(pcb["components"])):
+        if MECH_REF_RX.match(des):
+            continue
+        mismatches.append(
+            {
+                "designator": des,
+                "field": "extraInCpl",
+                "baselineValue": None,
+                "exportedValue": cpl_parts[des]["layer"],
+                "delta": None,
+                "reason": "Component present in CPL but absent from PCB baseline",
+            }
+        )
+
+    return {
+        "checkedCount": checked,
+        "skippedThtOrMechanical": skipped_tht_or_mech,
+        "mismatches": mismatches,
+        "manualAssemblyCheckRequired": manual_confirm,
+    }
+
+
+def _compare_netlist_to_pcb_pads(parsed_nl: Dict[str, Any], pcb: Dict[str, Any]) -> Dict[str, Any]:
+    # Build expected map: (designator, pad_num) -> set of non-empty net names
+    sch_pads: Dict[str, Dict[str, Set[str]]] = {}
+    for des in parsed_nl["components"]:
+        if MECH_REF_RX.match(des):
+            continue
+        sch_pads.setdefault(des, {})
+    for net_name, entries in parsed_nl["nets"].items():
+        if _is_unconnected_net(net_name):
+            continue
+        for e in entries:
+            des = e["designator"]
+            if MECH_REF_RX.match(des):
+                continue
+            sch_pads.setdefault(des, {}).setdefault(str(e["pin"]).strip(), set()).add(net_name)
+
+    pcb_pads: Dict[str, Dict[str, Set[str]]] = {}
+    mismatches: List[Dict[str, Any]] = []
+    skipped_mech_pads = 0
+
+    for des, comp in sorted(pcb["components"].items()):
+        if comp["mountType"] == "mechanical" or MECH_REF_RX.match(des):
+            continue
+        pad_map: Dict[str, Set[str]] = {}
+        for pad in comp["pads"]:
+            ptype = pad["type"]
+            pnum = pad["pad"]
+            pnet = pad["net"]
+            if ptype in ("npth", "mech", "mechanical") or not pnum:
+                skipped_mech_pads += 1
+                continue
+            nets_for_pad = pad_map.setdefault(pnum, set())
+            if not _is_unconnected_net(pnet):
+                nets_for_pad.add(pnet)
+        # Check duplicate pads on the same pad number carrying conflicting nets!
+        for pnum, pnets in pad_map.items():
+            if len(pnets) > 1:
+                mismatches.append(
+                    {
+                        "designator": des,
+                        "pad": pnum,
+                        "field": "duplicatePadConflict",
+                        "baselineValue": sorted(pnets),
+                        "exportedValue": None,
+                        "reason": f"Duplicate pads numbered '{pnum}' on {des} carry conflicting nets: {sorted(pnets)}",
+                    }
+                )
+        pcb_pads[des] = pad_map
+
+    for des in sorted(set(sch_pads) - set(pcb_pads)):
+        mismatches.append(
+            {
+                "designator": des,
+                "pad": None,
+                "field": "missingInPcb",
+                "baselineValue": sorted(sch_pads[des].keys(), key=natural_pin_sort_key),
+                "exportedValue": None,
+                "reason": f"Schematic component {des} not found in PCB baseline",
+            }
+        )
+    for des in sorted(set(pcb_pads) - set(sch_pads)):
+        mismatches.append(
+            {
+                "designator": des,
+                "pad": None,
+                "field": "extraInPcb",
+                "baselineValue": None,
+                "exportedValue": sorted(pcb_pads[des].keys(), key=natural_pin_sort_key),
+                "reason": f"PCB component {des} not found in schematic netlist",
+            }
+        )
+
+    checked_pads = 0
+    for des in sorted(set(sch_pads) & set(pcb_pads)):
+        s_map = sch_pads[des]
+        p_map = pcb_pads[des]
+        all_pnums = sorted(set(s_map) | set(p_map), key=natural_pin_sort_key)
+        for pnum in all_pnums:
+            checked_pads += 1
+            s_nets = s_map.get(pnum, set())
+            p_nets = p_map.get(pnum, set())
+            if s_nets != p_nets:
+                mismatches.append(
+                    {
+                        "designator": des,
+                        "pad": pnum,
+                        "field": "padNet",
+                        "baselineValue": sorted(s_nets) if s_nets else ["NC"],
+                        "exportedValue": sorted(p_nets) if p_nets else ["NC"],
+                        "reason": f"Pad net mismatch on {des}.{pnum}: schematic={sorted(s_nets) or ['NC']} vs pcb={sorted(p_nets) or ['NC']}",
+                    }
+                )
+
+    return {
+        "checkedComponents": len(set(sch_pads) & set(pcb_pads)),
+        "checkedPads": checked_pads,
+        "skippedMechanicalPads": skipped_mech_pads,
+        "mismatches": mismatches,
+    }
+
+
+def _parse_cpl_rows(
+    cpl_path: Path, excluded_refs: Set[str]
+) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+    cpl_headers, cpl_rows = read_eda_table(cpl_path)
+    c_des_col = pick_col(cpl_headers, [r"^designator", r"位号", r"refdes", r"reference"])
+    c_x_col = pick_col(cpl_headers, [r"mid\s*x", r"center\s*x", r"pos\s*x", r"中心\s*x", r"^x(\(|$)"])
+    c_y_col = pick_col(cpl_headers, [r"mid\s*y", r"center\s*y", r"pos\s*y", r"中心\s*y", r"^y(\(|$)"])
+    c_layer_col = pick_col(cpl_headers, [r"layer", r"side", r"图层", r"面"])
+    c_rot_col = pick_col(cpl_headers, [r"rot", r"angle", r"旋转", r"角度"])
+
+    fails: List[Dict[str, Any]] = []
+    warns: List[str] = []
+    for req_label, col in [
+        ("Designator", c_des_col),
+        ("Mid X", c_x_col),
+        ("Mid Y", c_y_col),
+        ("Rotation", c_rot_col),
+        ("Layer", c_layer_col),
+    ]:
+        if not col:
+            fails.append(
+                {
+                    "code": "MISSING_REQUIRED_COLUMN",
+                    "file": "cpl",
+                    "column": req_label,
+                    "headers": cpl_headers,
+                }
+            )
+
+    cpl_parts: Dict[str, Dict[str, Any]] = {}
+    if c_des_col:
+        for row_num, row in cpl_rows:
+            ref = row.get(c_des_col, "").strip()
+            if not ref:
+                fails.append({"code": "MISSING_DESIGNATOR", "row": row_num, "column": c_des_col})
+                continue
+            if MECH_REF_RX.match(ref) or ref in excluded_refs:
+                continue
+
+            raw_x = row.get(c_x_col, "") if c_x_col else ""
+            raw_y = row.get(c_y_col, "") if c_y_col else ""
+            raw_rot = row.get(c_rot_col, "") if c_rot_col else ""
+            raw_layer = row.get(c_layer_col, "") if c_layer_col else ""
+
+            x_mm = parse_length_mm(raw_x, c_x_col or "") if c_x_col else None
+            y_mm = parse_length_mm(raw_y, c_y_col or "") if c_y_col else None
+            rot_deg = parse_rotation_deg(raw_rot) if c_rot_col else None
+            layer = normalize_layer(raw_layer) if c_layer_col else "unknown"
+
+            if c_x_col and x_mm is None:
+                fails.append(
+                    {
+                        "code": "INVALID_CPL_VALUE",
+                        "row": row_num,
+                        "designator": ref,
+                        "column": c_x_col,
+                        "rawValue": raw_x,
+                        "reason": "X coordinate is empty, non-numeric, or non-finite",
+                    }
+                )
+            if c_y_col and y_mm is None:
+                fails.append(
+                    {
+                        "code": "INVALID_CPL_VALUE",
+                        "row": row_num,
+                        "designator": ref,
+                        "column": c_y_col,
+                        "rawValue": raw_y,
+                        "reason": "Y coordinate is empty, non-numeric, or non-finite",
+                    }
+                )
+            if c_rot_col and rot_deg is None:
+                fails.append(
+                    {
+                        "code": "INVALID_CPL_VALUE",
+                        "row": row_num,
+                        "designator": ref,
+                        "column": c_rot_col,
+                        "rawValue": raw_rot,
+                        "reason": "Rotation angle is empty, non-numeric, or non-finite",
+                    }
+                )
+            if c_layer_col and layer not in ("top", "bottom"):
+                fails.append(
+                    {
+                        "code": "INVALID_CPL_VALUE",
+                        "row": row_num,
+                        "designator": ref,
+                        "column": c_layer_col,
+                        "rawValue": raw_layer,
+                        "reason": "Layer must resolve to top or bottom",
+                    }
+                )
+
+            if ref in cpl_parts:
+                fails.append({"code": "DUPLICATE_CPL_DESIGNATOR", "row": row_num, "designator": ref})
+            cpl_parts[ref] = {
+                "row": row_num,
+                "designator": ref,
+                "xMm": x_mm,
+                "yMm": y_mm,
+                "layer": layer,
+                "rotationDeg": rot_deg,
+                "rotationRaw": raw_rot,
+            }
+    return cpl_parts, fails, warns
+
+
+# -------------------------------------------------------------- bom-cpl -----
 
 
 def cmd_bom_cpl(args: argparse.Namespace) -> int:
     bom_headers, bom_rows = read_eda_table(Path(args.bom))
-    cpl_headers, cpl_rows = read_eda_table(Path(args.cpl))
 
     b_des_col = pick_col(bom_headers, [r"^designator", r"位号", r"refdes", r"reference"])
     b_lcsc_col = pick_col(bom_headers, [r"lcsc", r"supplier\s*part", r"立创.*编号", r"商品编号"])
@@ -571,25 +1261,17 @@ def cmd_bom_cpl(args: argparse.Namespace) -> int:
     b_qty_col = pick_col(bom_headers, [r"quantity", r"^qty$", r"数量"])
     b_dnp_col = pick_col(bom_headers, [r"^dnp$", r"populate", r"贴片", r"bom"])
 
-    c_des_col = pick_col(cpl_headers, [r"^designator", r"位号", r"refdes", r"reference"])
-    c_x_col = pick_col(cpl_headers, [r"mid\s*x", r"center\s*x", r"pos\s*x", r"中心\s*x", r"^x(\(|$)"])
-    c_y_col = pick_col(cpl_headers, [r"mid\s*y", r"center\s*y", r"pos\s*y", r"中心\s*y", r"^y(\(|$)"])
-    c_layer_col = pick_col(cpl_headers, [r"layer", r"side", r"图层", r"面"])
-    c_rot_col = pick_col(cpl_headers, [r"rot", r"angle", r"旋转", r"角度"])
-
-    fails: List[str] = []
+    fails: List[Any] = []
     warns: List[str] = []
     rotation_watchlist: List[Dict[str, str]] = []
 
     if not b_des_col:
-        fails.append(f"Could not locate Designator column in BOM headers: {bom_headers}")
-    if not c_des_col:
-        fails.append(f"Could not locate Designator column in CPL headers: {cpl_headers}")
+        fails.append({"code": "MISSING_REQUIRED_COLUMN", "file": "bom", "column": "Designator", "headers": bom_headers})
 
     bom_parts: Dict[str, Dict[str, str]] = {}
     bom_dnp_or_mech: Set[str] = set()
     if b_des_col:
-        for row in bom_rows:
+        for row_num, row in bom_rows:
             refs = split_designators(row.get(b_des_col, ""))
             if not refs:
                 continue
@@ -600,9 +1282,9 @@ def cmd_bom_cpl(args: argparse.Namespace) -> int:
             if b_qty_col and row.get(b_qty_col, "").isdigit():
                 q = int(row[b_qty_col])
                 if q != len(refs):
-                    warns.append(f"BOM row '{','.join(refs)}' Quantity={q} differs from expanded designator count={len(refs)}")
-            is_dnp = bool(DNP_VAL_RX.match(val) or dnp_raw.lower() in ("yes", "true", "1", "dnp", "no", "不贴"))
-            # Note: if column is 'Do Not Populate'/'DNP', 'yes'/'true' means DNP; ignore 'no' unless value says DNP
+                    warns.append(
+                        f"BOM row {row_num} '{','.join(refs)}' Quantity={q} differs from expanded designator count={len(refs)}"
+                    )
             if b_dnp_col and "dnp" in b_dnp_col.lower():
                 is_dnp = dnp_raw.lower() in ("yes", "true", "1", "dnp") or bool(DNP_VAL_RX.match(val))
             elif b_dnp_col and "populate" in b_dnp_col.lower():
@@ -615,47 +1297,36 @@ def cmd_bom_cpl(args: argparse.Namespace) -> int:
                     bom_dnp_or_mech.add(ref)
                     continue
                 if ref in bom_parts:
-                    fails.append(f"Duplicate BOM designator: {ref}")
+                    fails.append({"code": "DUPLICATE_BOM_DESIGNATOR", "row": row_num, "designator": ref})
                 bom_parts[ref] = {"designator": ref, "value": val, "footprint": fp, "lcsc": lcsc}
                 if not LCSC_RX.match(lcsc):
-                    fails.append(f"BOM part {ref} ({val}/{fp}) missing valid LCSC Part # (got '{lcsc}')")
+                    fails.append(
+                        {
+                            "code": "INVALID_LCSC_PART",
+                            "row": row_num,
+                            "designator": ref,
+                            "value": val,
+                            "footprint": fp,
+                            "rawValue": lcsc,
+                        }
+                    )
                 if ROTATION_WATCH_FP_RX.search(fp) or re.match(r"^(U|D|LED|Q|J)\d+", ref, re.IGNORECASE):
                     rotation_watchlist.append({"designator": ref, "footprint": fp, "lcsc": lcsc})
 
-    cpl_parts: Dict[str, Dict[str, Any]] = {}
-    xs: List[float] = []
-    ys: List[float] = []
-    if c_des_col:
-        for row in cpl_rows:
-            ref = row.get(c_des_col, "").strip()
-            if not ref:
-                continue
-            if MECH_REF_RX.match(ref) or ref in bom_dnp_or_mech:
-                continue
-            x_mm = parse_length_mm(row.get(c_x_col, ""), c_x_col or "") if c_x_col else None
-            y_mm = parse_length_mm(row.get(c_y_col, ""), c_y_col or "") if c_y_col else None
-            layer = normalize_layer(row.get(c_layer_col, "")) if c_layer_col else "unknown"
-            rot = row.get(c_rot_col, "") if c_rot_col else ""
-            if ref in cpl_parts:
-                fails.append(f"Duplicate CPL designator: {ref}")
-            cpl_parts[ref] = {"designator": ref, "xMm": x_mm, "yMm": y_mm, "layer": layer, "rotation": rot}
-            if x_mm is not None:
-                xs.append(x_mm)
-            if y_mm is not None:
-                ys.append(y_mm)
-            if layer not in ("top", "bottom"):
-                warns.append(f"CPL part {ref} has non-standard layer value '{row.get(c_layer_col, '')}'")
+    cpl_parts, cpl_fails, cpl_warns = _parse_cpl_rows(Path(args.cpl), bom_dnp_or_mech)
+    fails.extend(cpl_fails)
+    warns.extend(cpl_warns)
 
     bom_set = set(bom_parts.keys())
     cpl_set = set(cpl_parts.keys())
     in_bom_only = sorted(bom_set - cpl_set)
     in_cpl_only = sorted(cpl_set - bom_set)
     if in_bom_only:
-        fails.append(f"Parts in BOM but missing from CPL ({len(in_bom_only)}): {in_bom_only[:20]}")
+        fails.append({"code": "MISSING_IN_CPL", "count": len(in_bom_only), "designators": in_bom_only[:20]})
     if in_cpl_only:
         warns.append(f"Parts in CPL but not in active BOM ({len(in_cpl_only)}, verify THT/QR/PCB-only): {in_cpl_only[:20]}")
 
-    # Coordinate bounds checking (exact bbox via --board-bbox or --gerber, or span check via --board-mm)
+    # Coordinate bounds check — INDEPENDENTLY per valid axis so invalid X never skips Y out-of-bounds!
     bbox: Optional[Tuple[float, float, float, float]] = None
     if args.gerber:
         g = _inspect_gerber(Path(args.gerber), layers=2, smt=False)
@@ -670,31 +1341,68 @@ def cmd_bom_cpl(args: argparse.Namespace) -> int:
 
     if bbox and cpl_parts:
         xmin, ymin, xmax, ymax = bbox
-        tol = 1.0  # 1 mm tolerance for edge-overhanging connectors
-        oob = [
-            ref for ref, p in cpl_parts.items()
-            if p["xMm"] is not None and p["yMm"] is not None
-            and not (xmin - tol <= p["xMm"] <= xmax + tol and ymin - tol <= p["yMm"] <= ymax + tol)
-        ]
-        if oob:
-            fails.append(f"CPL parts outside board outline bbox {bbox} (±1mm): {oob[:20]}")
-    elif args.board_mm and xs and ys:
+        tol = 1.0
+        for ref, p in sorted(cpl_parts.items()):
+            if p["xMm"] is not None and not (xmin - tol <= p["xMm"] <= xmax + tol):
+                fails.append(
+                    {
+                        "code": "CPL_OUT_OF_BOUNDS",
+                        "row": p["row"],
+                        "designator": ref,
+                        "axis": "X",
+                        "valueMm": round(p["xMm"], 3),
+                        "boundsMm": [xmin - tol, xmax + tol],
+                    }
+                )
+            if p["yMm"] is not None and not (ymin - tol <= p["yMm"] <= ymax + tol):
+                fails.append(
+                    {
+                        "code": "CPL_OUT_OF_BOUNDS",
+                        "row": p["row"],
+                        "designator": ref,
+                        "axis": "Y",
+                        "valueMm": round(p["yMm"], 3),
+                        "boundsMm": [ymin - tol, ymax + tol],
+                    }
+                )
+    elif args.board_mm and cpl_parts:
         m = re.match(r"^\s*([\d.]+)\s*[xX×,]\s*([\d.]+)\s*$", args.board_mm)
         if not m:
             raise ValueError("--board-mm must look like WxH (e.g. 96.5x49.5)")
         w, h = float(m.group(1)), float(m.group(2))
-        span_x = max(xs) - min(xs)
-        span_y = max(ys) - min(ys)
-        if span_x > w + 2.0 or span_y > h + 2.0:
-            fails.append(f"CPL coordinate span ({span_x:.2f}x{span_y:.2f} mm) exceeds --board-mm {w}x{h} mm")
-        elif min(xs) < -1.0 or min(ys) < -1.0 or max(xs) > w + 1.0 or max(ys) > h + 1.0:
+        xs = [p["xMm"] for p in cpl_parts.values() if p["xMm"] is not None]
+        ys = [p["yMm"] for p in cpl_parts.values() if p["yMm"] is not None]
+        if xs and (max(xs) - min(xs)) > w + 2.0:
+            fails.append({"code": "CPL_SPAN_EXCEEDS_BOARD", "axis": "X", "spanMm": round(max(xs) - min(xs), 3), "limitMm": w})
+        if ys and (max(ys) - min(ys)) > h + 2.0:
+            fails.append({"code": "CPL_SPAN_EXCEEDS_BOARD", "axis": "Y", "spanMm": round(max(ys) - min(ys), 3), "limitMm": h})
+        if xs and ys and (min(xs) < -1.0 or min(ys) < -1.0 or max(xs) > w + 1.0 or max(ys) > h + 1.0):
             warns.append(
-                f"CPL span ({span_x:.2f}x{span_y:.2f} mm) fits inside {w}x{h} mm, "
-                "but coordinates are offset from (0,0) — pass --gerber or --board-bbox for exact origin verification"
+                "CPL coordinates are offset from (0,0) — pass --gerber or --board-bbox for exact origin bounds check"
             )
 
+    # Optional PCB baseline orientation/placement cross-check (Issue #6)
+    pcb_compare: Optional[Dict[str, Any]] = None
+    orientation_status = "unverified_no_pcb_baseline"
+    if args.pcb_ref:
+        pcb = _load_pcb_baseline(Path(args.pcb_ref))
+        offsets = _load_offset_config(args.offset_config)
+        pcb_compare = _compare_pcb_to_cpl(
+            pcb, cpl_parts, offsets, args.pos_tol_mm, args.angle_tol_deg, args.allow_symmetric_180
+        )
+        if pcb_compare["mismatches"]:
+            orientation_status = "failed_against_pcb_baseline"
+            for mm in pcb_compare["mismatches"]:
+                fails.append({"code": "PCB_CPL_MISMATCH", **mm})
+        else:
+            orientation_status = "verified_against_pcb_baseline"
+    else:
+        warns.append(
+            "Orientation/polarity NOT verified (no --pcb-ref baseline provided; numeric format check alone cannot prove 0° vs 180° correctness)"
+        )
+
     ok = len(fails) == 0
-    payload = {
+    payload: Dict[str, Any] = {
         "ok": ok,
         "command": "bom-cpl",
         "activeBomCount": len(bom_parts),
@@ -702,6 +1410,9 @@ def cmd_bom_cpl(args: argparse.Namespace) -> int:
         "activeCplCount": len(cpl_parts),
         "inBomOnly": in_bom_only,
         "inCplOnly": in_cpl_only,
+        "formatValidationPassed": len(cpl_fails) == 0,
+        "orientationVerification": orientation_status,
+        "pcbBaselineComparison": pcb_compare,
         "smtRotationWatchlistCount": len(rotation_watchlist),
         "smtRotationWatchlist": rotation_watchlist[:50],
         "fails": fails,
@@ -710,7 +1421,216 @@ def cmd_bom_cpl(args: argparse.Namespace) -> int:
     text_lines = [
         f"BOM / CPL Cross-Audit: {'PASS' if ok else 'FAIL'}",
         f"  Active BOM: {len(bom_parts)}, Active CPL: {len(cpl_parts)}, Excluded DNP/Mech: {len(bom_dnp_or_mech)}",
+        f"  CPL Format Validation: {'PASS' if len(cpl_fails) == 0 else 'FAIL'} | Orientation Verification: {orientation_status}",
         f"  SMT 3D-Preview Rotation Watchlist: {len(rotation_watchlist)} part(s)",
+    ]
+    for f in fails:
+        text_lines.append(f"  [FAIL] {f}")
+    for w in warns:
+        text_lines.append(f"  [WARN] {w}")
+    return emit(payload, args.text, text_lines)
+
+
+# ------------------------------------------------------------ pcb-audit -----
+
+
+def cmd_pcb_audit(args: argparse.Namespace) -> int:
+    if not args.netlist and not args.cpl:
+        raise ValueError("pcb-audit requires at least one of --netlist or --cpl alongside --pcb-ref")
+
+    pcb = _load_pcb_baseline(Path(args.pcb_ref))
+    offsets = _load_offset_config(args.offset_config)
+    fails: List[Dict[str, Any]] = []
+    warns: List[str] = []
+
+    pad_net_result: Optional[Dict[str, Any]] = None
+    if args.netlist:
+        parsed_nl = parse_netlist(Path(args.netlist))
+        if parsed_nl["skippedComponentCount"] > 0 or parsed_nl["skippedEntryCount"] > 0:
+            fails.append(
+                {
+                    "code": "NETLIST_PARTIAL_PARSE",
+                    "skippedComponentCount": parsed_nl["skippedComponentCount"],
+                    "skippedEntryCount": parsed_nl["skippedEntryCount"],
+                }
+            )
+        pad_net_result = _compare_netlist_to_pcb_pads(parsed_nl, pcb)
+        for mm in pad_net_result["mismatches"]:
+            fails.append({"code": "SCH_PCB_PAD_MISMATCH", **mm})
+
+    cpl_result: Optional[Dict[str, Any]] = None
+    orientation_status = "unverified_no_cpl"
+    if args.cpl:
+        cpl_parts, cpl_fails, cpl_warns = _parse_cpl_rows(Path(args.cpl), set())
+        fails.extend(cpl_fails)
+        warns.extend(cpl_warns)
+        cpl_result = _compare_pcb_to_cpl(
+            pcb, cpl_parts, offsets, args.pos_tol_mm, args.angle_tol_deg, args.allow_symmetric_180
+        )
+        if cpl_result["mismatches"]:
+            orientation_status = "failed_against_pcb_baseline"
+            for mm in cpl_result["mismatches"]:
+                fails.append({"code": "PCB_CPL_MISMATCH", **mm})
+        else:
+            orientation_status = "verified_against_pcb_baseline"
+
+    ok = len(fails) == 0
+    payload = {
+        "ok": ok,
+        "command": "pcb-audit",
+        "pcbUnit": pcb["unit"],
+        "pcbOriginMm": pcb["originMm"],
+        "centerMode": pcb["centerMode"],
+        "bottomMirrorConvention": pcb["bottomMirrorConvention"],
+        "orientationVerification": orientation_status,
+        "padNetAudit": pad_net_result,
+        "cplAudit": cpl_result,
+        "fails": fails,
+        "warnings": warns,
+    }
+    text_lines = [
+        f"PCB Baseline Audit: {'PASS' if ok else 'FAIL'}",
+        f"  CenterMode: {pcb['centerMode']}, BottomMirror: {pcb['bottomMirrorConvention']}, Orientation: {orientation_status}",
+    ]
+    if pad_net_result:
+        text_lines.append(
+            f"  Pad-Net Check: components={pad_net_result['checkedComponents']}, pads={pad_net_result['checkedPads']}, "
+            f"mismatches={len(pad_net_result['mismatches'])}"
+        )
+    if cpl_result:
+        text_lines.append(
+            f"  PCB<->CPL Check: checked={cpl_result['checkedCount']}, skippedThtMech={len(cpl_result['skippedThtOrMechanical'])}, "
+            f"mismatches={len(cpl_result['mismatches'])}, manualFactoryConfirm={len(cpl_result['manualAssemblyCheckRequired'])}"
+        )
+    for f in fails:
+        text_lines.append(f"  [FAIL] {f}")
+    for w in warns:
+        text_lines.append(f"  [WARN] {w}")
+    return emit(payload, args.text, text_lines)
+
+
+# --------------------------------------------------- component-integrity ----
+
+
+def _load_comp_snapshot(path: Path) -> Dict[str, Dict[str, Any]]:
+    raw = json.loads(read_text_auto(path))
+    items = raw.get("components") if isinstance(raw, dict) and "components" in raw else raw
+    out: Dict[str, Dict[str, Any]] = {}
+    if isinstance(items, dict):
+        iterable = [({**v, "designator": v.get("designator") or k} if isinstance(v, dict) else {"designator": k}) for k, v in items.items()]
+    elif isinstance(items, list):
+        iterable = [c for c in items if isinstance(c, dict)]
+    else:
+        raise ValueError(f"Unsupported component snapshot structure in {path}")
+
+    for c in iterable:
+        props = c.get("props") if isinstance(c.get("props"), dict) else c
+        des = str(props.get("Designator") or props.get("designator") or c.get("designator") or "").strip()
+        if not des:
+            continue
+        pin_nets: Dict[str, str] = {}
+        pmap = c.get("pinInfoMap") or c.get("pins") or c.get("pinNets") or {}
+        if isinstance(pmap, dict):
+            for pk, pv in pmap.items():
+                if isinstance(pv, dict):
+                    pnum = str(pv.get("number") or pv.get("pin") or pk).strip()
+                    pnet = "" if pv.get("net") is None else str(pv.get("net")).strip()
+                else:
+                    pnum = str(pk).strip()
+                    pnet = "" if pv is None else str(pv).strip()
+                pin_nets[pnum] = pnet
+        out[des] = {
+            "designator": des,
+            "device": str(props.get("Device") or props.get("device") or c.get("device") or "").strip(),
+            "symbol": str(props.get("Symbol") or props.get("symbol") or c.get("symbol") or "").strip(),
+            "footprint": str(props.get("Footprint") or props.get("footprint") or c.get("footprint") or "").strip(),
+            "supplierPart": str(
+                props.get("Supplier Part") or props.get("LCSC") or props.get("supplierPart") or c.get("lcsc") or ""
+            ).strip(),
+            "pinNets": pin_nets,
+        }
+    return out
+
+
+def cmd_component_integrity(args: argparse.Namespace) -> int:
+    before = _load_comp_snapshot(Path(args.before))
+    after = _load_comp_snapshot(Path(args.after))
+    expected_swaps = {s.strip().upper() for s in (args.expected_swap or "").split(",") if s.strip()}
+
+    fails: List[Dict[str, Any]] = []
+    warns: List[Dict[str, Any]] = []
+    assoc_fields = ("device", "symbol", "footprint", "supplierPart")
+
+    for des in sorted(set(before) - set(after)):
+        fails.append(
+            {
+                "code": "COMPONENT_DELETED",
+                "designator": des,
+                "reason": "Component disappeared after Source update; do NOT auto-delete user parts — restore from snapshot",
+            }
+        )
+
+    for des in sorted(set(before) & set(after)):
+        b = before[des]
+        a = after[des]
+        is_swap = des.upper() in expected_swaps
+        for fld in assoc_fields:
+            bv, av = b[fld], a[fld]
+            if bv and not av:
+                fails.append(
+                    {
+                        "code": "ASSOCIATION_LOST",
+                        "designator": des,
+                        "field": fld,
+                        "before": bv,
+                        "after": av,
+                        "reason": f"{fld} was cleared during Source update (blocks ECO; restore snapshot or re-add verified library part)",
+                    }
+                )
+            elif bv and av and bv != av:
+                if is_swap:
+                    warns.append({"code": "EXPECTED_SWAP_CHANGED", "designator": des, "field": fld, "before": bv, "after": av})
+                else:
+                    fails.append(
+                        {
+                            "code": "UNEXPECTED_ASSOCIATION_CHANGE",
+                            "designator": des,
+                            "field": fld,
+                            "before": bv,
+                            "after": av,
+                            "reason": f"{fld} changed unexpectedly (pass --expected-swap {des} if intentional part replacement)",
+                        }
+                    )
+
+        # Pin net continuity check
+        for pnum, bnet in sorted(b["pinNets"].items(), key=lambda kv: natural_pin_sort_key(kv[0])):
+            anet = a["pinNets"].get(pnum, "")
+            if not _is_unconnected_net(bnet) and anet != bnet:
+                fails.append(
+                    {
+                        "code": "PIN_NET_CHANGED",
+                        "designator": des,
+                        "pin": pnum,
+                        "before": bnet,
+                        "after": anet or "NC",
+                        "reason": f"Pin {des}.{pnum} lost or changed net connectivity after update",
+                    }
+                )
+
+    ok = len(fails) == 0
+    payload = {
+        "ok": ok,
+        "blockEco": not ok,
+        "command": "component-integrity",
+        "beforeCount": len(before),
+        "afterCount": len(after),
+        "expectedSwaps": sorted(expected_swaps),
+        "fails": fails,
+        "warnings": warns,
+    }
+    text_lines = [
+        f"Source Component Integrity Check: {'PASS' if ok else 'FAIL (BLOCK ECO)'}",
+        f"  Before: {len(before)}, After: {len(after)}, Fails: {len(fails)}, Warnings: {len(warns)}",
     ]
     for f in fails:
         text_lines.append(f"  [FAIL] {f}")
@@ -723,17 +1643,8 @@ def cmd_bom_cpl(args: argparse.Namespace) -> int:
 
 
 def _parse_v3_log_file(path: Path) -> Dict[Tuple[str, str, str], Dict[str, Any]]:
-    """
-    Parse EasyEDA Pro V3 log (.esch2/.epcb2/.epan2/.ecfg) with:
-      - optional trailing '|' on the final line
-      - tombstones: empty body (||| or trailing ||), ||"", ||null, DELETE_DOC
-      - multi-DOCHEAD scoping keyed by (doc_uuid, type, id)
-      - LWW tie-breaking by (ticket, -client, line_order)
-    """
     text = read_text_auto(path)
-    docs_meta: Dict[str, Dict[str, Any]] = {}
     deleted_docs: Set[str] = set()
-    # key -> (ticket, neg_client, line_idx, payload_or_None)
     state: Dict[Tuple[str, str, str], Tuple[int, str, int, Optional[Dict[str, Any]]]] = {}
     cur_doc_id = path.name
     cur_client = ""
@@ -754,7 +1665,6 @@ def _parse_v3_log_file(path: Path) -> Dict[Tuple[str, str, str], Dict[str, Any]]
         rec_id = str(hdr.get("id") or "")
         ticket = int(hdr.get("ticket") or 0)
 
-        # Parse inner payload (empty string, "", null => deletion tombstone)
         is_deleted = False
         body_obj: Any = None
         bs = body_s.strip()
@@ -771,20 +1681,15 @@ def _parse_v3_log_file(path: Path) -> Dict[Tuple[str, str, str], Dict[str, Any]]
         if rec_type in ("DOCHEAD", "DOCTYPE"):
             cur_doc_id = rec_id or (str(body_obj.get("uuid") or "") if isinstance(body_obj, dict) else path.name) or path.name
             cur_client = str(body_obj.get("client") or "") if isinstance(body_obj, dict) else ""
-            docs_meta[cur_doc_id] = body_obj if isinstance(body_obj, dict) else {}
             continue
         if rec_type == "DELETE_DOC":
-            target_doc = rec_id or cur_doc_id
-            deleted_docs.add(target_doc)
+            deleted_docs.add(rec_id or cur_doc_id)
             continue
 
         key = (cur_doc_id, rec_type, rec_id)
         prev = state.get(key)
-        # Keep larger ticket; on equal ticket keep smaller client (lexicographic) or later append
         replace = False
-        if prev is None:
-            replace = True
-        elif ticket > prev[0]:
+        if prev is None or ticket > prev[0]:
             replace = True
         elif ticket == prev[0]:
             if cur_client and prev[1] and cur_client < prev[1]:
@@ -792,7 +1697,12 @@ def _parse_v3_log_file(path: Path) -> Dict[Tuple[str, str, str], Dict[str, Any]]
             elif cur_client == prev[1] and line_idx >= prev[2]:
                 replace = True
         if replace:
-            state[key] = (ticket, cur_client, line_idx, None if is_deleted else (body_obj if isinstance(body_obj, dict) else {"value": body_obj}))
+            state[key] = (
+                ticket,
+                cur_client,
+                line_idx,
+                None if is_deleted else (body_obj if isinstance(body_obj, dict) else {"value": body_obj}),
+            )
 
     live: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
     for key, (_, _, _, payload) in state.items():
@@ -803,7 +1713,6 @@ def _parse_v3_log_file(path: Path) -> Dict[Tuple[str, str, str], Dict[str, Any]]
 
 
 def _extract_project_snapshot(target: Path) -> Dict[str, Any]:
-    """Extract normalized components + nets snapshot from .eprj3 dir/manifest, V3 file, or netlist."""
     if target.is_file() and target.suffix.lower() == ".eprj3":
         target = target.parent
 
@@ -850,8 +1759,6 @@ def _extract_project_snapshot(target: Path) -> Dict[str, Any]:
                     attrs_by_parent.setdefault((doc_id, parent), {})[k] = v
                 if k.upper() == "NET" and v:
                     nets_seen.add(v)
-            elif "NET" in body and isinstance(body.get("net"), str) and body["net"]:
-                nets_seen.add(body["net"])
             elif isinstance(body.get("net"), str) and body["net"]:
                 nets_seen.add(body["net"])
 
@@ -956,20 +1863,26 @@ def cmd_pinmap(args: argparse.Namespace) -> int:
             if e["designator"].upper() == mcu.upper():
                 pins.append({"pin": e["pin"], "pinName": e.get("pinName", ""), "net": net_name})
 
-    def _pin_sort_key(item: Dict[str, str]) -> Tuple[int, int, str]:
-        p = item["pin"]
-        return (0, int(p), "") if p.isdigit() else (1, 0, p)
-
-    pins.sort(key=_pin_sort_key)
+    pins.sort(key=lambda item: natural_pin_sort_key(item["pin"]))
 
     if args.format == "json":
-        out_str = json.dumps({"ok": len(pins) > 0, "mcu": mcu, "pinCount": len(pins), "pins": pins}, indent=2, ensure_ascii=False)
+        out_str = json.dumps(
+            {
+                "ok": len(pins) > 0,
+                "mcu": mcu,
+                "format": parsed["format"],
+                "pinCount": len(pins),
+                "pins": pins,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
     elif args.format == "md":
         lines = [f"# {mcu} Pinout Map", "", "| Pin | Pin Name | Net |", "| :---: | :--- | :--- |"]
         for p in pins:
             lines.append(f"| `{p['pin']}` | `{p['pinName'] or '-'}` | `{p['net']}` |")
         out_str = "\n".join(lines) + "\n"
-    else:  # C header
+    else:
         guard = f"BOARD_PINS_{_c_macro_segment(mcu)}_H"
         lines = [
             "/* Auto-generated from EasyEDA Pro netlist by audit_artifacts.py pinmap */",
@@ -1037,7 +1950,7 @@ def cmd_manifest(args: argparse.Namespace) -> int:
         if not p.is_file():
             continue
         if out_resolved is not None and p.resolve() == out_resolved:
-            continue  # Exclude --out manifest file itself from hashing!
+            continue
         if p.name in (".DS_Store", "Thumbs.db"):
             continue
         rel = p.relative_to(rel_dir).as_posix()
@@ -1077,19 +1990,43 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Offline EDA artifact auditor for EasyEDA Pro / JLCEDA Pro")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    p_nl = sub.add_parser("netlist", help="Semantic netlist audit (single-pin nets, typos, shorts)")
-    p_nl.add_argument("file", help="Netlist file (EasyEDA JSON, Protel2 .net, or canonical JSON)")
+    p_nl = sub.add_parser("netlist", help="Semantic netlist audit (pinInfoMap/pins/canonical/Protel2)")
+    p_nl.add_argument("file", help="Netlist file")
+    p_nl.add_argument("--allow-mechanical-only", action="store_true", help="Exempt pure mechanical designs with 0 nets")
     p_nl.add_argument("--text", action="store_true")
     p_nl.set_defaults(func=cmd_netlist)
 
-    p_bc = sub.add_parser("bom-cpl", help="Cross-check BOM + CPL CSV/TSV files")
+    p_bc = sub.add_parser("bom-cpl", help="Strict BOM + CPL cross-check with optional PCB baseline orientation check")
     p_bc.add_argument("--bom", required=True, help="BOM file path")
     p_bc.add_argument("--cpl", required=True, help="Pick-and-Place / CPL file path")
-    p_bc.add_argument("--gerber", help="Optional Gerber ZIP/dir to extract exact outline bbox")
+    p_bc.add_argument("--gerber", help="Optional Gerber ZIP/dir for exact outline bbox")
     p_bc.add_argument("--board-bbox", help="Optional exact bbox: xmin,ymin,xmax,ymax (mm)")
     p_bc.add_argument("--board-mm", help="Optional nominal board size WxH (mm, span check)")
+    p_bc.add_argument("--pcb-ref", help="Optional PCB baseline JSON to verify placement, layer & orientation")
+    p_bc.add_argument("--offset-config", help="Optional JSON map {byDesignator, byFootprint} of rotation offsets (deg)")
+    p_bc.add_argument("--pos-tol-mm", type=float, default=0.15, help="Position tolerance vs PCB baseline (mm)")
+    p_bc.add_argument("--angle-tol-deg", type=float, default=1.0, help="Rotation tolerance vs PCB baseline (deg)")
+    p_bc.add_argument("--allow-symmetric-180", action="store_true", help="Allow 180-deg equivalence on non-polarized 2-pin passives")
     p_bc.add_argument("--text", action="store_true")
     p_bc.set_defaults(func=cmd_bom_cpl)
+
+    p_pa = sub.add_parser("pcb-audit", help="Verify Schematic<->PCB pad nets and PCB<->CPL coordinates/orientation")
+    p_pa.add_argument("--pcb-ref", required=True, help="PCB baseline JSON exported from editor")
+    p_pa.add_argument("--netlist", help="Optional schematic netlist for pad-by-pad net parity check")
+    p_pa.add_argument("--cpl", help="Optional CPL file for placement/layer/orientation parity check")
+    p_pa.add_argument("--offset-config", help="Optional JSON map {byDesignator, byFootprint} of rotation offsets (deg)")
+    p_pa.add_argument("--pos-tol-mm", type=float, default=0.15)
+    p_pa.add_argument("--angle-tol-deg", type=float, default=1.0)
+    p_pa.add_argument("--allow-symmetric-180", action="store_true")
+    p_pa.add_argument("--text", action="store_true")
+    p_pa.set_defaults(func=cmd_pcb_audit)
+
+    p_ci = sub.add_parser("component-integrity", help="Check pre/post Source component update association integrity")
+    p_ci.add_argument("--before", required=True, help="Pre-update component snapshot JSON")
+    p_ci.add_argument("--after", required=True, help="Post-update component snapshot JSON")
+    p_ci.add_argument("--expected-swap", help="Comma-separated designators intentionally swapped to a new part")
+    p_ci.add_argument("--text", action="store_true")
+    p_ci.set_defaults(func=cmd_component_integrity)
 
     p_gb = sub.add_parser("gerber", help="Verify Gerber ZIP or directory layers, drills & size")
     p_gb.add_argument("path", help="Gerber .zip file or directory")
