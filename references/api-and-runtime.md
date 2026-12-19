@@ -91,8 +91,8 @@ let groupId = null;
 let committed = false;
 if (canGroup) {
   const started = await eda.pcb_Document.beginCommandGroup('ai-batch-update');
-  groupId = started?.groupId;
-  if (typeof groupId !== 'string' || !groupId) {
+  groupId = typeof started?.groupId === 'string' ? started.groupId.trim() : '';
+  if (!groupId) {
     throw new Error('beginCommandGroup failed: missing groupId; aborting before batch mutations');
   }
 }
@@ -100,23 +100,31 @@ if (canGroup) {
 try {
   // ... batch PCB edits ...
   if (groupId) {
-    committed = await eda.pcb_Document.commitCommandGroup(groupId);
-    if (committed !== true) {
-      throw new Error(`commitCommandGroup(${groupId}) returned ${String(committed)}; do NOT save as success`);
+    const commitOk = await eda.pcb_Document.commitCommandGroup(groupId);
+    if (commitOk !== true) {
+      throw new Error(`commitCommandGroup(${groupId}) returned ${String(commitOk)}; do NOT save as success`);
     }
+    committed = true;
   }
 } catch (primaryErr) {
   if (groupId && !committed) {
+    let rbWarn = null;
     try {
       const rolledBack = await eda.pcb_Document.rollbackCommandGroup(groupId);
       if (rolledBack !== true) {
-        primaryErr.rollbackWarning = `rollbackCommandGroup(${groupId}) returned ${String(rolledBack)}; PCB state uncertain, do NOT save`;
+        rbWarn = `rollbackCommandGroup(${groupId}) returned ${String(rolledBack)}; PCB state uncertain, do NOT save`;
       }
     } catch (rbErr) {
-      primaryErr.rollbackWarning = `rollbackCommandGroup(${groupId}) threw: ${rbErr?.message || String(rbErr)}; PCB state uncertain, do NOT save`;
+      rbWarn = `rollbackCommandGroup(${groupId}) threw: ${rbErr?.message || String(rbErr)}; PCB state uncertain, do NOT save`;
+    }
+    if (rbWarn) {
+      if (typeof console !== 'undefined' && typeof console.error === 'function') console.error(rbWarn);
+      if (primaryErr && typeof primaryErr === 'object' && Object.isExtensible(primaryErr)) {
+        try { primaryErr.rollbackWarning = rbWarn; } catch (_) {}
+      }
     }
   }
-  throw primaryErr; // Never mask the primary error; do NOT proceed to save()
+  throw primaryErr; // Never mask primaryErr (even frozen/primitive errors); do NOT proceed to save()
 }
 ```
 

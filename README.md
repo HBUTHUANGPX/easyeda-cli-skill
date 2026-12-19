@@ -7,7 +7,7 @@ An engineering-grade AI Agent Skill for driving **EasyEDA Pro (`easyeda-pro`)** 
 Built on top of [`easyeda/easyeda-cli-skill`](https://github.com/easyeda/easyeda-cli-skill) with progressive-disclosure architecture, hardened cross-platform scripts, discovery-first hardware workflows, and offline manufacturing/netlist verification.
 
 ### Key Capabilities
-- **Thin Always-Loaded Kernel (`SKILL.md` ~130 lines)**: Slashes baseline context overhead by ~80% while loading domain guides on demand from `references/`.
+- **Thin Always-Loaded Kernel (`SKILL.md` ~100 lines)**: Slashes baseline context overhead by ~81% while loading domain guides on demand from `references/`.
 - **Two-Tier Dependency Contract**:
   - **Tier 0 (Zero Dependencies — Pure Bash or Native Windows PowerShell 5.1+)**: `detect-easyeda-cli.{sh,ps1,cmd}` and `eda-run.{sh,ps1}` (EPIPE-safe execution, UTF-8 Win32-safe `--code-file` invoke, recursive `format validate`, safe CLI-session cleanup).
   - **Tier 1 (Optional Python 3.8+ Stdlib Only — Zero `pip` Installs)**: `scripts/audit_artifacts.py` for offline `netlist` (native `pinInfoMap` + `pins` + Protel2), strict `bom-cpl` (UTF-16LE TSV & UTF-8 CSV + optional `--pcb-ref`), `pcb-audit` (pad-net & orientation baseline parity), `component-integrity` (Source update association guard), `gerber` (MM/INCH auto-parse), `.eprj3` semantic `diff`, MCU `pinmap` (`board_pins.h`), and SHA256 `manifest` generation.
@@ -62,7 +62,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.claude\skills\easyed
 | `references/project-git-and-workflow.md` | `.eprj3` two-way sync, Git/LFS, snapshots, CP1–CP5 human gates, legacy audit, delivery report |
 | `references/mcp-and-ecosystem.md` | MCP `stdio`/`http` config templates, CLI vs MCP guide, EasyEDA sibling skills & extensions |
 | `references/recipes.md` | 8 discovery-first end-to-end engineering playbooks (R1–R8) |
-| `tests/` | Offline unit tests (`test_detect.sh`, `test_detect.ps1`, `test_audit_artifacts.py`, `check_skill_integrity.py`) |
+| `tests/` | Offline unit tests (`test_detect.sh`, `test_detect.ps1`, `test_audit_artifacts.py`, `test_runtime_patterns.py`, `check_skill_integrity.py`) |
 
 ---
 
@@ -74,8 +74,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.claude\skills\easyed
 
 - **双层依赖契约**：
   - **Tier 0 零依赖核心**（纯 Bash / Windows PowerShell 5.1+）：跨平台客户端探测、健康检查、`EPIPE` 防护执行器、`--code-file` 安全调用、递归 `format validate` 与孤儿 CLI 会话清理。
-  - **Tier 1 可选离线审计器**（仅 Python 3.8+ 标准库，零 `pip` 依赖）：`scripts/audit_artifacts.py` 提供网表语义审查、BOM/CPL 双语交叉校验（原生兼容 EasyEDA UTF-16LE TAB 导出）、Gerber 层与尺寸预检、`.eprj3` 语义 Diff、MCU 固件引脚头文件（`board_pins.h`）导出与 SHA256 发布清单生成。
-- **渐进式加载与硬件安全护栏**：`SKILL.md` 瘦身至 ~130 行核心路由，按任务按需读取 `references/`；严格遵循“以本机 `--help`/`doc` 为准”，禁止编造立创料号、禁止未经确认调用 `place*Order` / `get*OrderUrl` 下单接口，强制 AC 市电 / `>48V` / 锂电池人工安规停机与四级放行门禁。
+  - **Tier 1 可选离线审计器**（仅 Python 3.8+ 标准库，零 `pip` 依赖）：`scripts/audit_artifacts.py` 提供网表语义审查（原生兼容 `pinInfoMap`/`pins`/Protel2）、严格 BOM/CPL 双语交叉校验（原生兼容 UTF-16LE TAB 导出 + 可选 `--pcb-ref` 方向校验）、`pcb-audit`（原理图↔PCB 焊盘网络与贴装基准核对）、`component-integrity`（Source 器件更新关联完整性防丢）、Gerber 层与尺寸预检、`.eprj3` 语义 Diff、MCU 固件引脚头文件（`board_pins.h`）导出与 SHA256 发布清单生成。
+- **渐进式加载与硬件安全护栏**：`SKILL.md` 瘦身至 ~100 行核心路由，按任务按需读取 `references/`；严格遵循“以本机 `--help`/`doc` 为准”，禁止编造立创料号、禁止未经确认调用 `place*Order` / `get*OrderUrl` 下单接口，强制 AC 市电 / `>48V` / 锂电池人工安规停机与四级放行门禁。
 
 ### 快速验证
 

@@ -17,7 +17,7 @@ Use `PCB_Document.getCanvasOrigin()` / `setCanvasOrigin()` / `convertCanvasOrigi
 1. **ECO Sync**: Activate the PCB document, await `DMT_EditorControl.waitForDocumentReady(tabId)`, and run `PCB_Document.importChanges(...)` (verify signature). Cross-check imported component count and net count against the schematic; resolve missing footprints or pin-count mismatches before placement.
 2. **Board Outline & Mechanical Locks**:
    - Place board outline (`BoardOutline` layer), internal cutouts, mounting holes (`M2/M2.5/M3` with screw-head courtyard keepouts), and edge-critical connectors (USB-C overhang, buttons, LEDs, headers) first, then **lock** them before placing remaining parts.
-   - Wrap batch PCB edits in `PCB_Document.beginCommandGroup()` / `commitCommandGroup()` / `rollbackCommandGroup()` (v4.1.93+; see `references/api-and-runtime.md`).
+   - Wrap batch PCB edits in `PCB_Document.beginCommandGroup` (capturing `groupId`) / `commitCommandGroup(groupId)` / `rollbackCommandGroup(groupId)` (v4.1.93+; see `references/api-and-runtime.md` §5).
 3. **Layer Count & JLCPCB Indicative Stackups** (`PCB_Layer.setTheNumberOfCopperLayers`, `getStackup`, `getAllLayers`):
    - Standard 4-layer assignment: `L1 Signal (Top)` / `In1 GND` / `In2 Power` / `L4 Signal (Bottom)`.
    - Typical JLCPCB / 嘉立创 4-layer economic stackup IDs: `JLC04161H-7628` (1.6 mm) and `JLC04161H-3313` (1.6 mm).
@@ -75,7 +75,13 @@ Never declare a PCB "done" until all 4 gates pass:
   2. Adapt BOM/CPL headers & ordering notes to the detected `edition` (`mainland` → 嘉立创下单助手 / 立创商城 vs `international` → JLCPCB / LCSC).
   3. **Export PCB Baseline & Run Deterministic Offline Audits (Format vs Orientation)**:
      - Format checks alone (`bom-cpl` without `--pcb-ref`) validate finite X/Y/rotation numbers and board bounds, **not** electrical polarity or rotation correctness (`180°` is syntactically valid even when reversed!).
-     - Export an optional `pcb_baseline.json` from the PCB (`unit`, `origin`, `centerMode`, `bottomMirrorConvention`, and `components[].{designator, footprint, layer, x, y, rotation, mountType, polaritySensitive, zeroAngleOffsetDeg, pads:[{pad, net, type}]}` — query exact getter names via `doc api --class-name PCB_PrimitiveComponent` / `PCB_PrimitivePad`) and run:
+     - Export an optional `pcb_baseline.json` from the PCB (confirm live getter signatures via `doc api --class-name PCB_PrimitiveComponent` / `PCB_PrimitivePad` / `PCB_Document.getCanvasOrigin`) using this validated schema:
+       - `unit`: `"mm"` | `"mil"` | `"in"` | `"inch"` (strictly validated)
+       - `origin`: `{ "x": 0, "y": 0 }` (also accepts `getCanvasOrigin()` `{ "offsetX", "offsetY" }`)
+       - `centerMode`: `"component_origin"` | `"pad_bbox_center"` | `"body_bbox_center"` | `"mid"` (align with CPL center definition!)
+       - `bottomMirrorConvention`: `"none"` | `"mirror_180"` | `"negate"`
+       - `components[]`: `{ designator, footprint, layer, x, y, rotation, mountType ("smd"|"tht"|"mixed"|"mechanical"), dnp?, polaritySensitive?, symmetricModulo?, zeroAngleOffsetDeg?, pads: [{ pad, net, type ("smd"|"tht"|"npth"|"mech") }] }`
+     - Run deterministic audits:
      ```bash
      python3 "<skill-dir>/scripts/audit_artifacts.py" gerber "<gerber.zip>" --layers 4 --smt --text
      python3 "<skill-dir>/scripts/audit_artifacts.py" pcb-audit \

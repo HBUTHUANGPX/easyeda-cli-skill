@@ -23,68 +23,108 @@
 ---
 
 ## R2. LCSC Basic-First Batch Part Selection with Per-Item Fallback (立创基础库批量选型与回退)
-1. **Verify APIs**: `LIB_Device.batchSearchDevices`, `LIB_Device.getByLcscIds`, `LIB_Device.search`, `ELIB_DeviceJlcLibraryCategory`.
-2. **Pre-flight**: Check `doctor.runMode !== "OFFLINE"`. Confirm required electrical specs (package, voltage/current derating) with user.
-3. **Resilient Batch → Bounded Per-Item Fallback Skeleton** (handles `"result.lists" is not an array`, empty/partial returns; never blindly picks first fuzzy hit):
+1. **Verify APIs**: `LIB_Device.batchSearchDevices` (returns `Array<{ wd, total, devices }>`), `LIB_Device.getByLcscIds(lcscIds, libraryUuid?, allowMultiMatch?)`, `LIB_Device.searchByProperties`, `LIB_Device.search`, `ELIB_DeviceJlcLibraryCategory`.
+2. **Pre-flight**: Check `doctor.runMode !== "OFFLINE"`. Confirm required electrical specs (package, voltage/current derating) with user. Note: `LIB_Device.search` is fuzzy (may return community fake IDs or `DOCUMENT_NOT_READY` during cold start); prefer `getByLcscIds` / `searchByProperties` for exact part matching.
+3. **Resilient Batch → Bounded Per-Item Fallback Skeleton** (handles real `group.devices` & `attributes`/`otherProperty`/`property` shapes, `"result.lists" is not an array`, empty `{}` returns, `stock === 0`, and bounded retry cap):
    ```javascript
    // Confirm exact options & return fields with: doc api --class-name LIB_Device
-   const { queries } = __CLI__.args; // [{ wd, exactLcsc?, exactMpn?, limit }]
-   const resolved = {}, ambiguous = {}, outOfStock = [], queryFailed = [];
+   const { queries, maxFallback = 25, maxRetries = 1 } = __CLI__.args; // [{ wd, exactLcsc?, exactMpn?, limit?, offset? }]
+   const resolved = {}, ambiguous = {}, outOfStock = [], notFound = [], queryFailed = [];
    const unresolved = [];
-   const summarize = (x) => ({
-     lcscId: x.lcscId || x.supplierId || null,
-     mpn: x.mpn || x.name || null,
-     footprint: x.footprintName || null,
-     libraryCategory: x.jlcLibraryCategory ?? null,
-     libraryCategoryVerified: x.jlcLibraryCategory != null,
-     stock: x.stock ?? null,
-     stockVerified: typeof x.stock === 'number',
-   });
-   const pickMatches = (q, items) => {
+   const isNonEmptyObj = (x) => Boolean(x && typeof x === 'object' && !Array.isArray(x) && Object.keys(x).length > 0);
+   const summarize = (x) => {
+     const a = (x && typeof x.attributes === 'object' && x.attributes) || {};
+     const p = (x && typeof x.property === 'object' && x.property) || {};
+     const op = (x && typeof x.otherProperty === 'object' && x.otherProperty) ||
+                (p && typeof p.otherProperty === 'object' && p.otherProperty) || {};
+     const lcscId = a['Supplier Part'] || op['Supplier Part'] || p.supplierId || x.supplierId || x.lcscId || null;
+     const mpn = a['Manufacturer Part'] || op['Manufacturer Part'] || p.manufacturerId || x.manufacturerId || x.mpn || x.displayTitle || x.title || x.name || null;
+     const footprint = x.footprint?.displayTitle || x.footprint?.name || x.footprintName || a.Footprint || p.footprintName || null;
+     const libraryCategory = String(x.jlcLibraryCategory || a.jlcLibraryCategory || p.jlcLibraryCategory || '').trim() || null;
+     const rawStock = x.stock ?? a.stock ?? p.stock;
+     const stock = typeof rawStock === 'number' && Number.isFinite(rawStock) ? rawStock : null;
+     return {
+       uuid: x.uuid || null, lcscId, mpn, footprint,
+       libraryCategory, libraryCategoryVerified: libraryCategory != null,
+       stock, stockVerified: stock !== null,
+     };
+   };
+   const pickMatches = (q, rawList) => {
+     const items = rawList.filter(isNonEmptyObj).map(summarize);
      const hasExact = Boolean(q.exactLcsc || q.exactMpn);
      if (!hasExact) return { exact: [], fuzzy: items };
-     const exact = items.filter((x) =>
-       (!q.exactLcsc || (x.lcscId || x.supplierId) === q.exactLcsc) &&
-       (!q.exactMpn || (x.mpn || x.name) === q.exactMpn)
+     const wantLcsc = q.exactLcsc ? String(q.exactLcsc).trim().toUpperCase() : null;
+     const wantMpn = q.exactMpn ? String(q.exactMpn).trim().toUpperCase() : null;
+     const exact = items.filter((s) =>
+       (!wantLcsc || (s.lcscId && String(s.lcscId).trim().toUpperCase() === wantLcsc)) &&
+       (!wantMpn || (s.mpn && String(s.mpn).trim().toUpperCase() === wantMpn))
      );
      return { exact, fuzzy: items };
    };
+   const classifyHit = (q, exact, fuzzy, fromFallback) => {
+     if (exact.length === 1) {
+       const hit = exact[0];
+       if (hit.stockVerified && hit.stock <= 0) outOfStock.push({ query: q.wd, part: hit, reason: 'verified_zero_stock' });
+       else resolved[q.wd] = hit;
+       return true;
+     }
+     if (exact.length > 1) { ambiguous[q.wd] = exact.slice(0, 5); return true; }
+     if (fuzzy.length > 0 && (fromFallback || !(q.exactLcsc || q.exactMpn))) {
+       ambiguous[q.wd] = fuzzy.slice(0, 5); // Never blindly pick first fuzzy hit!
+       return true;
+     }
+     return false; // Retry via exact fallback when batch fuzzy hits missed exactLcsc/exactMpn or returned 0 items
+   };
    try {
-     const groups = await eda.lib_Device.batchSearchDevices({ queries });
+     const apiQueries = queries.map(({ wd, limit, offset }) => ({
+       wd: String(wd).trim(), ...(limit != null ? { limit } : {}), ...(offset != null ? { offset } : {}),
+     }));
+     const groups = await eda.lib_Device.batchSearchDevices({ queries: apiQueries });
      if (!Array.isArray(groups)) throw new Error('batchSearchDevices returned non-array');
-     const byWd = new Map(groups.map((g) => [g?.query || g?.wd, Array.isArray(g?.items) ? g.items : null]));
+     const byWd = new Map(groups.map((g) => [
+       String(g?.wd ?? g?.query ?? '').trim(),
+       Array.isArray(g?.devices) ? g.devices : (Array.isArray(g?.items) ? g.items : null),
+     ]));
      for (const q of queries) {
-       const items = byWd.get(q.wd);
+       const items = byWd.get(String(q.wd).trim());
        if (!Array.isArray(items)) { unresolved.push(q); continue; }
        const { exact, fuzzy } = pickMatches(q, items);
-       if (exact.length === 1) resolved[q.wd] = summarize(exact[0]);
-       else if (exact.length > 1 || fuzzy.length > 0) ambiguous[q.wd] = (exact.length ? exact : fuzzy).slice(0, 5).map(summarize);
-       else unresolved.push(q);
+       if (!classifyHit(q, exact, fuzzy, false)) unresolved.push(q);
      }
    } catch (batchErr) {
      unresolved.push(...queries);
    }
    // Bounded per-item fallback ONLY for failed/unresolved queries
+   let fallbackRan = 0;
    for (const q of unresolved) {
-     try {
-       const hits = q.exactLcsc
-         ? await eda.lib_Device.getByLcscIds(q.exactLcsc)
-         : await eda.lib_Device.search(q.wd, undefined, undefined, undefined, q.limit || 10, 1);
-       const list = Array.isArray(hits) ? hits : (hits ? [hits] : []);
-       if (list.length === 0) {
-         outOfStock.push({ query: q.wd, reason: 'verified_no_results' });
-       } else {
-         const { exact, fuzzy } = pickMatches(q, list);
-         if (exact.length === 1) resolved[q.wd] = summarize(exact[0]);
-         else ambiguous[q.wd] = (exact.length ? exact : fuzzy).slice(0, 5).map(summarize); // Never blindly pick first fuzzy hit!
-       }
-     } catch (itemErr) {
-       queryFailed.push({ query: q.wd, error: itemErr?.message || String(itemErr) });
+     if (fallbackRan >= maxFallback) {
+       queryFailed.push({ query: q.wd, error: `exceeded maxFallback (${maxFallback})` });
+       continue;
      }
+     fallbackRan += 1;
+     let done = false, lastErr = null;
+     for (let attempt = 0; attempt <= maxRetries && !done; attempt++) {
+       try {
+         const hits = q.exactLcsc
+           ? await eda.lib_Device.getByLcscIds(q.exactLcsc, undefined, true)
+           : await eda.lib_Device.search(q.wd, undefined, undefined, undefined, q.limit || 10, 1);
+         const list = Array.isArray(hits) ? hits.filter(isNonEmptyObj) : (isNonEmptyObj(hits) ? [hits] : []);
+         if (list.length === 0) {
+           notFound.push({ query: q.wd, reason: 'no_matching_records' });
+         } else {
+           const { exact, fuzzy } = pickMatches(q, list);
+           classifyHit(q, exact, fuzzy, true);
+         }
+         done = true;
+       } catch (itemErr) {
+         lastErr = itemErr?.message || String(itemErr);
+       }
+     }
+     if (!done) queryFailed.push({ query: q.wd, error: lastErr || 'fallback failed' });
    }
-   return { resolved, ambiguous, outOfStock, queryFailed };
+   return { resolved, ambiguous, outOfStock, notFound, queryFailed };
    ```
-4. **Verify**: Prioritize `STANDARD` (Basic) in-stock SMT parts; explicitly distinguish `queryFailed` vs `outOfStock` and report `libraryCategoryVerified` / `stockVerified` at **CP1**.
+4. **Verify**: Prioritize `STANDARD` (Basic) in-stock SMT parts; explicitly distinguish `resolved`, `ambiguous`, `outOfStock` (verified `stock <= 0`), `notFound` (no matching catalog record), and `queryFailed` (API/shape error), plus `libraryCategoryVerified` / `stockVerified` at **CP1**.
 
 ---
 

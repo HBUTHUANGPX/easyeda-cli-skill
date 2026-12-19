@@ -73,30 +73,41 @@ When the user hands over an existing `.eprj3` / `.epro2` project ("review this b
 
 ## 6. Standardized CP2–CP5 Evidence-Tracked Acceptance Report Template
 
-Strictly separate **Design Rule Checks (ERC/DRC)**, **Analytical/Simulated Functional Checks**, and **Physical Bench Verification** — and record **Human Risk Acceptance** separately from **"Test Passed"**.
+Strictly separate **Design Rule Checks**, **Functional Analysis / Simulation**, and **Physical Bench Tests** — and always record **Human Risk Acceptance** separately from **"Test Passed"**.
 
-Use the 5-state evidence vocabulary on every check row:
-- `Calculated` — derived analytically from nominal component values/formulas (not yet bench-tested)
-- `Simulated` — verified via SPICE/PI/thermal simulation with explicit model provenance
-- `Bench-Tested` — physically measured on assembled hardware
-- `Unverified` — not simulated or measured (missing model or requires physical board bring-up)
-- `N/A` — not applicable to this board (state applicability condition)
+Use a strict, consistent status vocabulary on every check row:
+- **Design Rule / Static Export Checks**: `Static Check` (ERC, DRC, format, netlist/BOM/CPL/Gerber static checks — never implies physical electrical function works!)
+- **Functional & Physical Evidence States (5-state vocabulary)**:
+  - `Calculated` — derived analytically from nominal component values/formulas (not yet bench-tested)
+  - `Simulated` — verified via SPICE/PI/thermal simulation with explicit model provenance
+  - `Bench-Tested` — physically measured on assembled hardware
+  - `Unverified` — not simulated or measured (missing model or requires physical board bring-up)
+  - `N/A` — not applicable to this board (explicitly state why in `Applicability`)
 
-### Report Structure
-- **Environment & Execution**: Edition (`lceda-pro`/`easyeda-pro`), version, `doctor` (`endpoint`, `connected`, `versionMatch`, `runMode`), Source vs Canvas path, barriers awaited, PCB `groupId` command groups used.
+### Lightweight Report Template
+- **Environment & Execution**: Edition (`lceda-pro`/`easyeda-pro`), version, `doctor` (`endpoint`, `connected`, `versionMatch`, `runMode`), Source vs Canvas path, barriers awaited, PCB `groupId` command groups used, session cleanup status (`origin:user` untouched).
 - **Evidence Matrix**:
 
-| Gate / CP | Item | Applicability | Basis / Constraint | Method | Evidence Status | Result | Artifact Evidence | Risk Acceptance |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| CP2 / G1-2 | Format + ERC + Netlist | All boards | V3 schema, ERC 0, 0 orphan nets | `eda-run validate`, `SCH_Drc`, `audit_artifacts.py netlist` | `Calculated` (Static) | PASS | `tmp/netlist_audit.json`, `tmp/sch.png` | None needed |
-| CP4 / G3 | PCB DRC + Ratlines | All boards | JLC 2/4L rules, 0 unrouted | `PCB_Drc.checkDetailed`, `getRatlines` | `Calculated` (Static) | PASS | `tmp/drc.json`, `tmp/pcb_top.png` | None needed |
-| CP4 | Decoupling proximity | IC supply pins | Datasheet + ~2 mm guideline (center-to-center) | Pad center distance + trace length check | `Calculated` | 2.12 mm center-to-center (exception noted) | `tmp/pcb_baseline.json` | Human review required |
-| CP5 / G4 | Gerber / BOM / CPL / PCB Baseline | SMT release | Layer set, finite coords, PCB↔CPL parity | `audit_artifacts.py gerber`, `pcb-audit`, `bom-cpl --pcb-ref` | `Calculated` (Export) | PASS (factory 3D preview pending) | `releases/v1/release_manifest.json` | Factory 3D SMT check pending |
-| CP5 | Functional & Thermal | Circuit-specific | Target timing, brightness, UVLO, charge cutoff, temp rise | Optional SPICE (if models exist) + bench bring-up | `Unverified` | Pending physical board | `N/A` (missing SPICE models) | **Not tested** — bench test mandatory |
+| CP / Gate | Class | Item | Applicability | Basis / Constraint | Method | Status | Result | Artifact Evidence | Risk Acceptance |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| CP2 / G1-2 | Design Rule | Format + ERC + Netlist | All boards | V3 schema, ERC 0, 0 orphan nets | `eda-run validate`, `SCH_Drc`, `audit_artifacts.py netlist` | `Static Check` | PASS / FAIL | `tmp/netlist_audit.json` | None / Explain |
+| CP2 | Design Rule | Schematic Readability | All boards | Local wiring, functional zoning, key calc params, 0 label collisions | `renderRegion` / `getPngFile` + visual inspection | `Static Check` | PASS + manual checklist | `tmp/sch_overview.png` | Manual review list |
+| CP3 / CP4 | Design Rule | Outline, Stackup & Power Loop | All boards | Mechanical drawing, JLC stackup, datasheet loop guidance | Define metric (center-to-center / edge-to-edge / routed trace) + DRC | `Calculated` | Metric + exception note | `tmp/pcb_baseline.json` | Human accept if exception |
+| CP4 / G3 | Design Rule | PCB DRC, Ratlines & Decoupling | All boards | JLC rules, 0 ratlines, IC datasheet (guideline ~2 mm advisory only) | `PCB_Drc.checkDetailed`, `getRatlines`, explicit distance metric | `Static Check` | PASS + measured metric | `tmp/drc.json`, `tmp/pcb_2d.png` | Record exception rationale |
+| CP5 / G4 | Design Rule | Gerber / BOM / CPL / PCB Baseline | SMT release | Layer set, finite coords, PCB↔CPL parity | `audit_artifacts.py gerber`, `pcb-audit`, `bom-cpl --pcb-ref`, `manifest` | `Static Check` | PASS (factory 3D pending) | `releases/<v>/release_manifest.json` | Factory 3D SMT preview required |
+| CP5 | Functional Analysis | Optional SPICE / Timing / Thermal | Circuit-specific | Target spec & component models | Optional NGspice (`getSimulationNetlistFile`) or hand calculation | `Calculated` / `Simulated` / `Unverified` | Value or missing-model note | Sim log or `N/A` | Distinguish calc vs test |
+| CP5 | Physical Bench | Power-Up, Battery/Protection, Polarity, Charge Cutoff, Thermal | Powered / battery boards | Battery protection boundaries, connector polarity, charge limits, temp rise | Physical bench bring-up (current-limited supply, scope, thermal) | `Unverified` → `Bench-Tested` | Pending hardware | Lab log (post-bringup) | **Not tested** — mandatory before release |
 
-### Sanitized Worked Example (555 Breathing-LED Prototype)
-Even when ERC = `0`, DRC = `0`, `0` ratlines, and all Gate-4 file checks pass, report remaining unverified items transparently:
-- **Breathing period (~4.57 s)**: `Calculated` from nominal RC time constant (`R`, `C` tolerances and capacitor voltage/temperature drift not yet measured; SPICE omitted due to missing vendor subcircuit model → `Unverified` in simulation).
-- **Decoupling (`U2` VDD to `C3` power pad)**: Measured **2.12 mm pad-center-to-pad-center** (pad edge-to-edge ~1.1 mm, routed copper length ~2.4 mm); ~2 mm guideline is advisory for a low-frequency CMOS 555 — exception documented for human acceptance at CP4, not an electrical failure.
-- **Unverified Physical Bench Items (Mandatory Before Sign-Off)**: Perceived LED brightness curve, low-voltage startup boundary, battery protection / charge termination cutoff & connector polarity check, and steady-state thermal rise under worst-case supply.
-- **Session Hygiene**: Confirm CLI sessions closed with `--destroy` (`origin:user` untouched) + list `manualAssemblyCheckRequired` parts for JLCPCB/嘉立创 3D SMT preview.
+### Sanitized Worked Example (555 Breathing-LED Prototype — ERC/DRC Clean, Bench Tests Unverified)
+
+| CP / Gate | Class | Item | Applicability | Basis / Constraint | Method | Status | Result | Artifact Evidence | Risk Acceptance |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| CP2 / G1-2 | Design Rule | Format + ERC + Netlist | Applicable | V3 valid, ERC 0, 20 parts / 14 nets | `eda-run validate`, `SCH_Drc`, `audit_artifacts.py netlist` | `Static Check` | PASS (0 errors) | `tmp/netlist_audit.json` | None needed |
+| CP2 | Design Rule | Schematic Readability | Applicable | Zoned power/555/LED blocks, R/C values visible, no overlapping labels | `SCH_ManufactureData.getPngFile` + manual check | `Static Check` | PASS (verify LED polarity & header pinout) | `tmp/sch_page1.png` | Manual review recorded |
+| CP3 / CP4 | Design Rule | Board Outline, Power Loop & Decoupling | Applicable | 42×28 mm 2L board; CMOS 555 datasheet + ~2 mm advisory guideline | Pad center-to-center (`U2` VDD to `C3` = 2.12 mm; pad edge-to-edge ~1.1 mm; routed trace ~2.4 mm) | `Calculated` | 2.12 mm center-to-center (exceeds 2.0 mm advisory by 0.12 mm; acceptable for low-freq CMOS 555) | `tmp/pcb_baseline.json`, `tmp/pcb_top.png` | **Accepted by human** (not an electrical failure) |
+| CP4 / G3 | Design Rule | PCB DRC & Ratlines | Applicable | JLC 2L economic rules, 0 ratlines, pours rebuilt | `PCB_Drc.checkDetailed`, `getRatlines` | `Static Check` | PASS (0 errors, 0 ratlines) | `tmp/drc.json` | None needed |
+| CP5 / G4 | Design Rule | Gerber + BOM/CPL + PCB Baseline | Applicable | 2L + SMT, finite coords, PCB↔CPL pad-net & orientation match | `gerber`, `pcb-audit`, `bom-cpl --pcb-ref`, `manifest` | `Static Check` | PASS (D1/U1/Q1 on factory 3D preview watchlist) | `releases/v1/release_manifest.json` | Factory 3D preview pending |
+| CP5 | Functional Analysis | Breathing Cycle (~4.57 s) | Applicable | Target ~4–5 s breathing period | Nominal RC formula (`R`/`C` tolerance & DC bias not simulated; vendor SPICE model unavailable) | `Calculated` | ~4.57 s nominal; SPICE `Unverified` (missing model) | `tmp/calc_notes.md` | **Accepted for prototype** (not simulated/measured) |
+| CP5 | Physical Bench | Perceived LED Brightness & Low-Voltage Startup | Applicable | Visual curve & minimum supply voltage | Assembled board + adjustable PSU | `Unverified` | Not measured yet | None | **Unverified — bench test required** |
+| CP5 | Physical Bench | Battery Protection, Charge Cutoff, Polarity & Temp Rise | Applicable (Li-ion powered) | Cell UVLO/OVP boundary, JST/USB polarity, charge termination current, steady-state thermal rise | Current-limited bring-up + DMM + thermal camera | `Unverified` | Not measured yet | None | **Unverified — human safety sign-off & bench test mandatory** |
+| CP5 | Functional Analysis | High-Speed Impedance (90 Ω USB / RF) | `N/A` (USB power-only, no data/RF) | No differential data or RF traces | Applicability check | `N/A` | Not applicable | `tmp/netlist_audit.json` | None needed |
