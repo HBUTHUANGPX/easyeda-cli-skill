@@ -1,0 +1,87 @@
+{
+  "schemaVersion": "pcb-circuit-template/1.0",
+  "templateId": "imu_6axis_decoupling_module",
+  "title": "6-Axis MEMS IMU & Local Decoupling Block (SPI/I2C)",
+  "redistributable": true,
+  "ports": [
+    { "name": "VDD", "pinRole": "analog_core_supply" },
+    { "name": "VDDIO", "pinRole": "digital_io_supply" },
+    { "name": "GND", "pinRole": "ground_return" },
+    { "name": "BUS_SCK", "pinRole": "spi_sclk_or_i2c_scl" },
+    { "name": "BUS_SDI", "pinRole": "spi_mosi_or_i2c_sda" },
+    { "name": "BUS_SDO", "pinRole": "spi_miso_or_addr" },
+    { "name": "BUS_CS", "pinRole": "spi_cs_n" },
+    { "name": "INT1", "pinRole": "data_ready_interrupt" }
+  ],
+  "localNets": ["IMU_VDD_FILT", "IMU_VDDIO_FILT"],
+  "sensitiveNets": ["BUS_SCK", "BUS_SDI", "BUS_SDO", "INT1"],
+  "applicableDevices": [
+    { "mpn": "ICM-42688-P", "package": "LGA-14_2.5x3.0mm_P0.5mm", "manufacturer": "TDK InvenSense" },
+    { "mpn": "BMI088", "package": "LGA-16_3.0x4.5mm_P0.5mm", "manufacturer": "Bosch Sensortec" }
+  ],
+  "supplyRangeV": { "min": 1.71, "nominal": 3.3, "max": 3.6 },
+  "imuAxisConvention": {
+    "boardAxisConvention": "REP-103_FLU",
+    "defaultRotationDeg": 0.0,
+    "note": "Pin-1 marker defines +X/+Y sensor frame per target IMU datasheet; any rotation change requires firmware frame update"
+  },
+  "peripherals": [
+    {
+      "roleId": "U_IMU",
+      "isPrimaryDevice": true,
+      "valueSpec": "6-Axis MEMS IMU",
+      "package": "LGA-14_2.5x3.0mm_P0.5mm",
+      "pinNetRoles": { "VDD": "IMU_VDD_FILT", "VDDIO": "IMU_VDDIO_FILT", "GND": "GND", "SCK": "BUS_SCK", "SDI": "BUS_SDI", "SDO": "BUS_SDO", "CS": "BUS_CS", "INT1": "INT1" }
+    },
+    {
+      "roleId": "C_VDD_DEC",
+      "valueSpec": "100nF X7R 0402",
+      "package": "C0402",
+      "pinNetRoles": { "1": "IMU_VDD_FILT", "2": "GND" }
+    },
+    {
+      "roleId": "C_VDDIO_DEC",
+      "valueSpec": "100nF X7R 0402",
+      "package": "C0402",
+      "pinNetRoles": { "1": "IMU_VDDIO_FILT", "2": "GND" }
+    },
+    {
+      "roleId": "R_VDD_ISO",
+      "valueSpec": "0R or Ferrite Bead",
+      "package": "R0402",
+      "pinNetRoles": { "1": "VDD", "2": "IMU_VDD_FILT" }
+    },
+    {
+      "roleId": "R_VDDIO_ISO",
+      "valueSpec": "0R or Ferrite Bead",
+      "package": "R0402",
+      "pinNetRoles": { "1": "VDDIO", "2": "IMU_VDDIO_FILT" }
+    }
+  ],
+  "relativePlacementConstraints": [
+    { "fromRole": "C_VDD_DEC", "toRole": "U_IMU", "method": "routed_copper_path", "maxMm": 3.0, "rationale": "Low-inductance MEMS analog decoupling" },
+    { "fromRole": "C_VDDIO_DEC", "toRole": "U_IMU", "method": "routed_copper_path", "maxMm": 3.0, "rationale": "Clean digital I/O decoupling" }
+  ],
+  "keepouts": [
+    { "zone": "mems_mechanical_stress_keepout", "layers": ["all"], "reason": "Keep mounting screws, board-edge V-score stress, and hot power inductors away from MEMS IMU package" }
+  ],
+  "mandatoryChecks": [
+    "Re-query LIB_Device live for exact LGA-14 vs LGA-16 pin numbering before wiring (pinouts differ across IMU families!)",
+    "Verify +X/+Y/+Z axis arrow silkscreen against chassis/robot body-frame convention",
+    "Avoid vias-in-pad without VIPPO and keep solid unbroken GND reference plane under SPI/I2C clock"
+  ],
+  "datasheetRefs": [
+    { "document": "TDK ICM-42688-P Datasheet (DS-000347)", "version": "Rev 1.7 (2022)", "page": 23, "note": "Recommended PCB land pattern, decoupling, and axis orientation" },
+    { "document": "Bosch Sensortec BMI088 Datasheet (BST-BMI088-DS001)", "version": "Rev 1.8 (2022)", "page": 51, "note": "LGA-16 footprint, VDD/VDDIO decoupling, and axis convention" }
+  ],
+  "evidence": {
+    "datasheetReference": "verified_against_DS-000347_Rev1.7",
+    "ruleCheck": "offline_schema_and_constraint_validated",
+    "simulation": "not_applicable_digital_mems",
+    "hardwareBenchVerified": false,
+    "unverifiedItems": [
+      "Vibration/resonance immunity and zero-rate bias drift after reflow soldering on target chassis",
+      "SPI signal integrity at maximum target clock rate"
+    ]
+  }
+}

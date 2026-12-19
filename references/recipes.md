@@ -1,4 +1,4 @@
-# Discovery-First End-to-End Playbooks (`Recipes R1–R9`)
+# Discovery-First End-to-End Playbooks (`Recipes R1–R10`)
 
 > **4-Step Discipline for Every Recipe**:
 > 1. Confirm live method signatures on the installed client (`doc api --class-name <C> --method-name <m>`).
@@ -209,3 +209,15 @@
    python3 "<skill-dir>/scripts/audit_artifacts.py" pcb-compare "<tmp/score_a.json>" "<tmp/score_b.json>" --text
    ```
 4. **Gate**: Never auto-select a candidate with `hardFailCount > 0`, `hardUnknownCount > 0`, or `evidenceComparable: false`.
+
+---
+
+## R10. Closed-Loop Layout/Routing Optimization & Revision Review (智能优化与改版评审闭环)
+1. **Partition & Screen (Read-Only)**: Run `layout-partition`, `orientation-opt`, `assembly-audit`, and `layout-explore` (CP3) before any placement edits; keep locked interfaces intact.
+2. **Protect Critical Nets & Optimize Safely**: Generate `routing-strategy` (`#15`), audit `return-path-audit` (`#14`) & `power-pdn-audit` (`#16`), then preview low-speed trace cleanup with `trace-optimize` (dry-run first, `--apply-copy` only on an authorized copy with verified rollback).
+3. **Unified Review & Revision Diff**:
+   ```bash
+   python3 "<skill-dir>/scripts/audit_artifacts.py" pcb-review "<tmp/snap_revB.json>" --constraints "<c.json>" \
+     --revision revB --out-md "<tmp/revB.md>" --out-svg "<tmp/revB.svg>" --compare "<tmp/revA.json>" --text
+   ```
+4. **Gate**: Confirm `evidenceLostCount == 0`, zero hard failures, and human sign-off on all `manual_review` items (including 3D height, SMT rotation preview, and bench tests).

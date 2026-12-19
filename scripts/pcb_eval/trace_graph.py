@@ -29,13 +29,14 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from .snapshot import load_pcb_snapshot
 
 POWER_NET_RX = re.compile(
-    r"^(?:(?:A|D|P)?V(?:CC|DD|IN|BUS|BAT|OUT|SYS|PP|SS|EE|REF|CORE|IO|ANA|DIG)(?:[_-][A-Za-z0-9._+-]+)?|"
-    r"\+?\d+(?:[._V]\d+)?V\d*(?:[_-][A-Za-z0-9._+-]+)?|"
-    r"P\d+V\d+(?:[_-][A-Za-z0-9._+-]+)?|PWR(?:[_-].*)?|POWER(?:[_-].*)?)$",
+    r"^(?:(?:A|D|P)?V(?:CC|DD|IN|BUS|BAT|OUT|SYS|PP|REF|CORE|IO|ANA|DIG|MOT|REG|AUX|CHG|DRV)(?:\d+(?:V\d+)?|[A-Z]*\d*)?(?:[_-][A-Za-z0-9._+-]+)?|"
+    r"V\d+(?:[._V]\d+)?[A-Z]?(?:[_-][A-Za-z0-9._+-]+)?|"
+    r"\+?\d+(?:[._V]\d+)?V\d*[A-Z]?(?:[_-][A-Za-z0-9._+-]+)?|"
+    r"P\d+V\d+[A-Z]?(?:[_-][A-Za-z0-9._+-]+)?|B\+|PWR(?:[_-].*)?|POWER(?:[_-].*)?)$",
     re.IGNORECASE,
 )
 GND_NET_RX = re.compile(
-    r"^(?:A?D?P?C?E?GND\d*(?:[_-][A-Za-z0-9._+-]+)?|VSS\d*(?:[_-][A-Za-z0-9._+-]+)?|VEE|COM|COMMON|PGND|AGND|DGND|SGND|GNDA|GNDD)$",
+    r"^(?:A?D?P?C?E?S?GND\d*[A-Z]?(?:[_-][A-Za-z0-9._+-]+)?|A?D?P?VSS\d*(?:[_-][A-Za-z0-9._+-]+)?|VEE\d*(?:[_-][A-Za-z0-9._+-]+)?|B-|COM|COMMON)$",
     re.IGNORECASE,
 )
 

@@ -18,6 +18,17 @@ Subcommands:
   trace-audit          Analyze per-layer copper connectivity, real trace length, detour ratio, vias & branches
   pcb-score            Compute CP3/CP4 hard gates, coverage-separated conservative/verified scores & deductions
   pcb-compare          Compare multiple pcb-score/1.0 reports with strict anti-gaming comparability gates
+  routing-strategy     Topology-aware critical-net routing order, lock policy & Buck/Boost hot-loop checks
+  return-path-audit    Audit rebuilt filledCopper continuity, narrow bridges, floating islands & layer-change returns
+  power-pdn-audit      Compute piecewise DC R=rho*L/(w*t), IR drop, shared-trunk load sums & via/neck bottlenecks
+  trace-optimize       Dry-run (or authorized-copy) local trace straightening & redundant via cleanup with rollback
+  layout-partition     Netlist functional partitioning (power-downweighted), lock/plug checks & offline SVG
+  orientation-opt      Pad-accurate component rotation optimization, flyline crossings & escape-corridor estimate
+  assembly-audit       Mating/cable/jumper/tool clearances, silkscreen relocation & robot-board IMU axis audit
+  layout-explore       Seeded multi-strategy legal placement explorer (CP3 pre-filter + optional CP4 trial route)
+  pcb-review           Read-only unified review (JSON/Markdown/SVG) & anti-gaming revision-to-revision diff
+  template-check       Validate reusable circuit templates & isolated-namespace instantiation with review triggers
+  spice-report         Optional SPICE op/transient/sweep waveform verifier (never substitutes analytical formulas)
 """
 
 from __future__ import annotations
@@ -40,15 +51,29 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from pcb_eval import (  # noqa: E402
+    analyze_layout_partitions,
+    analyze_power_pdn,
+    analyze_return_path,
+    analyze_spice_simulation,
     analyze_traces,
+    apply_trace_optimizations,
+    audit_mechanical_assembly,
+    build_routing_strategy,
     compare_pcb_candidates,
+    compare_pcb_revisions,
+    explore_layout_candidates,
     format_compare_text,
     format_score_text,
+    generate_pcb_review,
+    instantiate_template,
     load_constraints,
     load_pcb_snapshot,
+    optimize_orientations,
+    plan_trace_optimizations,
     score_pcb,
     validate_constraints,
     validate_snapshot,
+    validate_template,
 )
 
 MAX_ZIP_MEMBER_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap against zip bombs
@@ -2559,6 +2584,275 @@ def cmd_pcb_compare(args: argparse.Namespace) -> int:
     return emit(payload, args.text, format_compare_text(rep))
 
 
+def _load_json_dict(path_str: str, flag_name: str) -> Dict[str, Any]:
+    raw = json.loads(read_text_auto(Path(path_str)))
+    if not isinstance(raw, dict):
+        raise ValueError(f"{flag_name} must be a JSON object (got {type(raw).__name__}): {path_str}")
+    return raw
+
+
+def _load_json_list(path_str: str, flag_name: str, wrap_key: Optional[str] = None) -> List[Any]:
+    raw = json.loads(read_text_auto(Path(path_str)))
+    if isinstance(raw, list):
+        return raw
+    if wrap_key and isinstance(raw, dict) and isinstance(raw.get(wrap_key), list):
+        return raw[wrap_key]
+    hint = f" or object with '{wrap_key}' array" if wrap_key else ""
+    raise ValueError(f"{flag_name} must be a JSON array{hint} (got {type(raw).__name__}): {path_str}")
+
+
+def cmd_routing_strategy(args: argparse.Namespace) -> int:
+    locks = [tok.strip() for e in (args.lock_net or []) for tok in e.split(",") if tok.strip()] or None
+    rep = build_routing_strategy(
+        Path(args.file),
+        constraints_or_path=Path(args.constraints) if args.constraints else None,
+        topology=args.topology,
+        manual_locked_nets=locks,
+    )
+    payload = {"command": "routing-strategy", **rep}
+    lines = [
+        f"Routing Strategy ({rep['topology']['topology']}): {'PASS' if rep['ok'] else 'WARN/FAIL'}",
+        f"  Locked nets ({len(rep['lockedNets'])}): {rep['lockedNets']}",
+        f"  Autoroute allowed ({len(rep['autorouteAllowedNets'])}): {rep['autorouteAllowedNets']}",
+        f"  Missing protocol params: {len(rep['missingProtocolParams'])}, Topology checks: {len(rep['topologyChecks'])}",
+    ]
+    return emit(payload, args.text, lines)
+
+
+def cmd_return_path_audit(args: argparse.Namespace) -> int:
+    nets_f = [tok.strip() for e in (args.net or []) for tok in e.split(",") if tok.strip()] or None
+    dpairs = _load_json_list(args.decoupling_pairs, "--decoupling-pairs", wrap_key="decouplingPairs") if args.decoupling_pairs else None
+    rep = analyze_return_path(
+        Path(args.file),
+        critical_nets=nets_f,
+        decoupling_pairs=dpairs,
+        min_bridge_mm=args.min_bridge_mm,
+        stitch_radius_mm=args.stitch_radius_mm,
+        antipad_clearance_mm=args.antipad_clearance_mm,
+    )
+    payload = {"command": "return-path-audit", **rep}
+    s = rep["summary"]
+    lines = [
+        f"Return Path Audit: {'PASS' if rep['ok'] else 'FAIL'} (verified={rep['verified']})",
+        (
+            f"  Islands={s['floatingIslandCount']} Bridges={s['narrowBridgeCount']} "
+            f"FloatingVias={s['unconnectedStitchingViaCount']} Splits={s['referenceInterruptionCount']} "
+            f"LayerChangeIssues={s['layerChangeReturnIssueCount']}"
+        ),
+    ]
+    return emit(payload, args.text, lines)
+
+
+def cmd_power_pdn_audit(args: argparse.Namespace) -> int:
+    budgets = _load_json_list(args.budgets, "--budgets", wrap_key="budgets")
+    rep = analyze_power_pdn(Path(args.file), budgets, temp_c=args.temp_c)
+    payload = {"command": "power-pdn-audit", **rep}
+    lines = [
+        f"Power PDN Audit (T={args.temp_c}C): {'PASS' if rep['ok'] else 'FAIL'} (verified={rep['verified']})",
+        f"  Nets={len(rep['nets'])}, Unknowns={len(rep['unknownItems'])}, Proof={rep['thermalAndSafetyProof']}",
+    ]
+    return emit(payload, args.text, lines)
+
+
+def cmd_trace_optimize(args: argparse.Namespace) -> int:
+    if args.apply_copy:
+        in_resolved = Path(args.file).resolve()
+        out_resolved = Path(args.apply_copy).resolve()
+        if out_resolved == in_resolved:
+            raise ValueError("--apply-copy must point to a distinct copy path (never overwrite original snapshot in place)")
+        rep = apply_trace_optimizations(
+            in_resolved,
+            constraints_or_path=Path(args.constraints) if args.constraints else None,
+            authorized_copy=True,
+            min_clearance_mm=args.min_clearance_mm,
+            min_gain_mm=args.min_gain_mm,
+        )
+        out_resolved.parent.mkdir(parents=True, exist_ok=True)
+        out_resolved.write_text(json.dumps(rep["snapshot"], indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        payload = {"command": "trace-optimize", **{k: v for k, v in rep.items() if k != "snapshot"}, "outputCopy": out_resolved.as_posix()}
+    else:
+        rep = plan_trace_optimizations(
+            Path(args.file),
+            constraints_or_path=Path(args.constraints) if args.constraints else None,
+            min_clearance_mm=args.min_clearance_mm,
+            min_gain_mm=args.min_gain_mm,
+        )
+        payload = {"command": "trace-optimize", **rep}
+    lines = [
+        f"Trace Optimize ({payload.get('mode', 'dry_run')}): proposals={payload['proposalCount']}, "
+        f"rejected={payload['rejectedCount']}, dCopper={payload['totalCopperDeltaMm']} mm, dVias={payload['totalViaDelta']}"
+    ]
+    return emit(payload, args.text, lines)
+
+
+def cmd_layout_partition(args: argparse.Namespace) -> int:
+    m_map = _load_json_dict(args.manual_map, "--manual-map") if args.manual_map else None
+    i_spec = _load_json_dict(args.interfaces, "--interfaces") if args.interfaces else None
+    rep = analyze_layout_partitions(Path(args.file), manual_assignments=m_map, interface_specs=i_spec)
+    if args.svg_out:
+        p = Path(args.svg_out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(rep["svg"], encoding="utf-8")
+    payload = {"command": "layout-partition", **{k: v for k, v in rep.items() if k != "svg"}}
+    if args.svg_out:
+        payload["svgOut"] = Path(args.svg_out).as_posix()
+    lines = [
+        f"Layout Partition: {'PASS' if rep['ok'] else 'CONFLICT'} | Groups={len(rep['groups'])} | "
+        f"FixedInterfaces={len(rep['fixedInterfaces'])} | Conflicts={len(rep['conflicts'])}"
+    ]
+    return emit(payload, args.text, lines)
+
+
+def cmd_orientation_opt(args: argparse.Namespace) -> int:
+    ang = _load_json_dict(args.angles, "--angles") if args.angles else None
+    plim = _load_json_list(args.pair_limits, "--pair-limits", wrap_key="pairLimits") if args.pair_limits else None
+    rep = optimize_orientations(Path(args.file), allowed_angles_by_des=ang, key_pair_limits_mm=plim)
+    payload = {"command": "orientation-opt", **rep}
+    lines = [
+        f"Orientation Opt (read-only): evaluated={rep['evaluatedCount']}, "
+        f"recommendedChanges={rep['recommendedChangeCount']}, skipped={rep['skippedCount']}"
+    ]
+    return emit(payload, args.text, lines)
+
+
+def cmd_assembly_audit(args: argparse.Namespace) -> int:
+    specs = _load_json_dict(args.specs, "--specs") if args.specs else None
+    rep = audit_mechanical_assembly(Path(args.file), profile=args.profile, mechanical_specs=specs)
+    if args.svg_out:
+        p = Path(args.svg_out)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        svg_text = rep.get("silkscreenPreviewSvg") or (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="80" viewBox="0 0 360 80">'
+            '<rect width="100%" height="100%" fill="#0f172a"/>'
+            '<text x="16" y="44" fill="#94a3b8" font-size="11" font-family="monospace">'
+            'No silkscreen relocations required</text></svg>'
+        )
+        p.write_text(svg_text, encoding="utf-8")
+    payload = {"command": "assembly-audit", **{k: v for k, v in rep.items() if k != "silkscreenPreviewSvg"}}
+    if args.svg_out:
+        payload["svgOut"] = Path(args.svg_out).as_posix()
+    s = rep["summary"]
+    lines = [
+        f"Mechanical/Assembly Audit ({args.profile}): {'PASS' if rep['ok'] else 'FAIL'} | "
+        f"errors={s['errorCount']} warnings={s['warningCount']} 3D={rep['3dInterferenceExcluded']}"
+    ]
+    return emit(payload, args.text, lines)
+
+
+def cmd_layout_explore(args: argparse.Namespace) -> int:
+    rep = explore_layout_candidates(
+        Path(args.file),
+        constraints_or_path=Path(args.constraints) if args.constraints else None,
+        seed=args.seed,
+        max_candidates=args.max_candidates,
+        time_budget_sec=args.time_budget,
+    )
+    if args.svg_dir:
+        d = Path(args.svg_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        for c in rep["candidates"]:
+            (d / f"{c['candidateId']}.svg").write_text(c["svg"], encoding="utf-8")
+    clean_cands = [{k: v for k, v in c.items() if k != "svg"} for c in rep["candidates"]]
+    payload = {"command": "layout-explore", **rep, "candidates": clean_cands}
+    lines = [
+        f"Layout Explore ({rep['evaluationStage']}, seed={rep['seed']}): recommended={rep['recommendedCandidateId']} | "
+        f"shortlisted={len(clean_cands)} eliminated={len(rep['eliminated'])} | trialRouted={rep['trialRoutingPerformed']}"
+    ]
+    return emit(payload, args.text, lines)
+
+
+def cmd_pcb_review(args: argparse.Namespace) -> int:
+    budgets = _load_json_list(args.budgets, "--budgets", wrap_key="budgets") if args.budgets else None
+    specs = _load_json_dict(args.specs, "--specs") if args.specs else None
+    silk = _load_json_list(args.silkscreen, "--silkscreen", wrap_key="silkscreen") if args.silkscreen else None
+    prod = _load_json_dict(args.production_audit, "--production-audit") if args.production_audit else None
+    rep = generate_pcb_review(
+        Path(args.file),
+        constraints_or_path=Path(args.constraints) if args.constraints else None,
+        stage=args.stage,
+        power_budgets=budgets,
+        assembly_profile=args.profile,
+        mechanical_specs=specs,
+        silkscreen_items=silk,
+        production_audit=prod,
+        revision_label=args.revision,
+    )
+    if args.out_md:
+        Path(args.out_md).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out_md).write_text(rep["markdown"], encoding="utf-8")
+    if args.out_svg:
+        Path(args.out_svg).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out_svg).write_text(rep["svg"], encoding="utf-8")
+    if args.out_json:
+        Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out_json).write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    diff_res = None
+    if args.compare:
+        old_rep = _load_json_dict(args.compare, "--compare")
+        diff_res = compare_pcb_revisions(old_rep, rep)
+        if args.compare_svg:
+            Path(args.compare_svg).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.compare_svg).write_text(diff_res["comparisonSvg"], encoding="utf-8")
+        diff_res = {k: v for k, v in diff_res.items() if k != "comparisonSvg"}
+
+    payload = {
+        "command": "pcb-review",
+        **{k: v for k, v in rep.items() if k not in ("svg", "markdown")},
+    }
+    if diff_res is not None:
+        payload["revisionDiff"] = diff_res
+        payload["ok"] = bool(rep["ok"] and diff_res["ok"])
+    c = rep["counts"]
+    lines = [
+        f"PCB Review [{rep['stage']}] {rep['designId']} ({rep['revisionLabel']}): {rep['scoreReport']['verdict']}",
+        f"  Errors={c['actualErrorCount']} Risks={c['heuristicRiskCount']} Manual={c['manualReviewCount']} CoverageGaps={c['coverageGapCount']}",
+    ]
+    if diff_res:
+        ds = diff_res["summary"]
+        lines.append(
+            f"  Diff ({diff_res['fromRevision']}->{diff_res['toRevision']}): "
+            f"resolved={ds['resolvedCount']} added={ds['addedCount']} unchanged={ds['unchangedCount']} evidence_lost={ds['evidenceLostCount']}"
+        )
+    return emit(payload, args.text, lines)
+
+
+def cmd_template_check(args: argparse.Namespace) -> int:
+    if args.instantiate:
+        ports = _load_json_dict(args.ports, "--ports") if args.ports else {}
+        rep = instantiate_template(
+            Path(args.file),
+            args.instantiate,
+            ports,
+            selected_device=args.device,
+            selected_package=args.package,
+            imu_axis_rotation_deg=args.imu_rot,
+            live_library_verified=args.live_library_verified,
+        )
+        payload = {"command": "template-check", "mode": "instantiate", **rep}
+        lines = [
+            f"Template Instantiate '{rep['templateId']}' ({rep['instancePrefix']}): "
+            f"reviewRequired={rep['reviewRequired']} localNets={len(rep['localNets'])}"
+        ]
+        return emit(payload, args.text, lines)
+
+    rep = validate_template(Path(args.file))
+    payload = {"command": "template-check", "mode": "validate", **rep}
+    lines = [f"Template Validate '{rep['templateId']}': {'PASS' if rep['ok'] else 'FAIL'} (fails={len(rep['fails'])})"]
+    return emit(payload, args.text, lines)
+
+
+def cmd_spice_report(args: argparse.Namespace) -> int:
+    spec = _load_json_dict(args.file, "spice-spec")
+    rep = analyze_spice_simulation(spec, try_live_ngspice=args.live_ngspice)
+    payload = {"command": "spice-report", **rep}
+    lines = [
+        f"SPICE Report ({rep['circuitName']}): status={rep['status']} verified={rep['verified']} "
+        f"(analyticalSubstituted={rep['analyticalFormulaSubstituted']})"
+    ]
+    return emit(payload, args.text, lines)
+
+
 # ------------------------------------------------------------------ main ----
 
 
@@ -2675,6 +2969,108 @@ def build_parser() -> argparse.ArgumentParser:
     p_pc.add_argument("reports", nargs="+", help="Two or more pcb-score/1.0 JSON files")
     p_pc.add_argument("--text", action="store_true")
     p_pc.set_defaults(func=cmd_pcb_compare)
+
+    p_rs = sub.add_parser("routing-strategy", help="Generate topology-aware critical-net routing order & lock policy (#15)")
+    p_rs.add_argument("file", help="PCB geometry snapshot JSON")
+    p_rs.add_argument("--constraints", help="Optional pcb-constraints/1.0 JSON")
+    p_rs.add_argument("--topology", choices=["buck", "boost", "generic"], help="Explicit converter topology")
+    p_rs.add_argument("--lock-net", action="append", help="Additional net(s) to lock from autorouting (repeatable or comma-separated)")
+    p_rs.add_argument("--text", action="store_true")
+    p_rs.set_defaults(func=cmd_routing_strategy)
+
+    p_rp = sub.add_parser("return-path-audit", help="Audit reference-plane continuity, bridges, islands & layer-change returns (#14)")
+    p_rp.add_argument("file", help="PCB geometry snapshot JSON")
+    p_rp.add_argument("--net", action="append", help="Filter to critical net(s) (repeatable or comma-separated)")
+    p_rp.add_argument("--decoupling-pairs", help="Optional JSON list of decoupling pair specs {capPowerPad, icPowerPad, capGndPad, icGndPad}")
+    p_rp.add_argument("--min-bridge-mm", type=float, default=1.0)
+    p_rp.add_argument("--stitch-radius-mm", type=float, default=3.0)
+    p_rp.add_argument("--antipad-clearance-mm", type=float, default=0.25)
+    p_rp.add_argument("--text", action="store_true")
+    p_rp.set_defaults(func=cmd_return_path_audit)
+
+    p_pdn = sub.add_parser("power-pdn-audit", help="Analyze piecewise DC R, IR drop, necking & via bottlenecks (#16)")
+    p_pdn.add_argument("file", help="PCB geometry snapshot JSON")
+    p_pdn.add_argument("--budgets", required=True, help="JSON list/object of per-net current budgets")
+    p_pdn.add_argument("--temp-c", type=float, default=25.0)
+    p_pdn.add_argument("--text", action="store_true")
+    p_pdn.set_defaults(func=cmd_power_pdn_audit)
+
+    p_to = sub.add_parser("trace-optimize", help="Dry-run or authorized-copy guarded local trace optimization (#17)")
+    p_to.add_argument("file", help="PCB geometry snapshot JSON")
+    p_to.add_argument("--constraints", help="Optional pcb-constraints/1.0 JSON")
+    p_to.add_argument("--apply-copy", help="Write optimized snapshot to a distinct authorized copy path (default: dry-run)")
+    p_to.add_argument("--min-clearance-mm", type=float, default=0.2)
+    p_to.add_argument("--min-gain-mm", type=float, default=0.2)
+    p_to.add_argument("--text", action="store_true")
+    p_to.set_defaults(func=cmd_trace_optimize)
+
+    p_lp = sub.add_parser("layout-partition", help="Netlist functional partitioning, lock/plug checks & offline SVG (#12)")
+    p_lp.add_argument("file", help="PCB geometry snapshot JSON")
+    p_lp.add_argument("--manual-map", help="Optional JSON {designator: groupId} overrides")
+    p_lp.add_argument("--interfaces", help="Optional JSON interface mating/sweep specs")
+    p_lp.add_argument("--svg-out", help="Optional SVG output path")
+    p_lp.add_argument("--text", action="store_true")
+    p_lp.set_defaults(func=cmd_layout_partition)
+
+    p_oo = sub.add_parser("orientation-opt", help="Pad-accurate component rotation optimization & flyline crossing analysis (#13)")
+    p_oo.add_argument("file", help="PCB geometry snapshot JSON")
+    p_oo.add_argument("--angles", help="Optional JSON {designator: [angles]}")
+    p_oo.add_argument("--pair-limits", help="Optional JSON list of {from, to, maxMm}")
+    p_oo.add_argument("--text", action="store_true")
+    p_oo.set_defaults(func=cmd_orientation_opt)
+
+    p_aa = sub.add_parser("assembly-audit", help="Mating/cable/jumper/tool clearances, silkscreen & robot-board IMU audit (#19)")
+    p_aa.add_argument("file", help="PCB geometry snapshot JSON")
+    p_aa.add_argument("--profile", choices=["standard", "hand_solder", "smt_production", "robot_board"], default="standard")
+    p_aa.add_argument("--specs", help="Optional JSON mechanical/silkscreen/IMU specs")
+    p_aa.add_argument("--svg-out", help="Optional silkscreen suggestion before/after SVG path")
+    p_aa.add_argument("--text", action="store_true")
+    p_aa.set_defaults(func=cmd_assembly_audit)
+
+    p_le = sub.add_parser("layout-explore", help="Seeded multi-candidate legal placement exploration (#18)")
+    p_le.add_argument("file", help="PCB geometry snapshot JSON")
+    p_le.add_argument("--constraints", help="Optional pcb-constraints/1.0 JSON")
+    p_le.add_argument("--seed", type=int, default=42)
+    p_le.add_argument("--max-candidates", type=int, default=4)
+    p_le.add_argument("--time-budget", type=float, default=5.0)
+    p_le.add_argument("--svg-dir", help="Optional directory to emit per-candidate SVGs")
+    p_le.add_argument("--text", action="store_true")
+    p_le.set_defaults(func=cmd_layout_explore)
+
+    p_rv = sub.add_parser("pcb-review", help="Unified read-only PCB review (JSON/MD/SVG) & revision comparison (#20)")
+    p_rv.add_argument("file", help="PCB geometry snapshot JSON")
+    p_rv.add_argument("--constraints", help="Optional pcb-constraints/1.0 JSON")
+    p_rv.add_argument("--stage", choices=["CP3", "CP4"], default="CP4")
+    p_rv.add_argument("--budgets", help="Optional power PDN budgets JSON")
+    p_rv.add_argument("--profile", choices=["standard", "hand_solder", "smt_production", "robot_board"], default="standard")
+    p_rv.add_argument("--specs", help="Optional mechanical/silkscreen specs JSON")
+    p_rv.add_argument("--silkscreen", help="Optional silkscreen items JSON array")
+    p_rv.add_argument("--production-audit", help="Optional pcb-audit or bom-cpl JSON output to merge into review")
+    p_rv.add_argument("--revision", default="revA")
+    p_rv.add_argument("--out-json", help="Save full review JSON")
+    p_rv.add_argument("--out-md", help="Save Markdown review report")
+    p_rv.add_argument("--out-svg", help="Save offline annotated board SVG")
+    p_rv.add_argument("--compare", help="Compare against an earlier pcb-review JSON report")
+    p_rv.add_argument("--compare-svg", help="Save side-by-side revision diff SVG")
+    p_rv.add_argument("--text", action="store_true")
+    p_rv.set_defaults(func=cmd_pcb_review)
+
+    p_tc = sub.add_parser("template-check", help="Validate or instantiate a reusable circuit template (#22)")
+    p_tc.add_argument("file", help="Template JSON file")
+    p_tc.add_argument("--instantiate", help="Instance prefix (e.g. ch1) to run isolated-namespace instantiation")
+    p_tc.add_argument("--ports", help="JSON {portName: netName} bindings for --instantiate")
+    p_tc.add_argument("--device", help="Selected MPN to check against verified devices")
+    p_tc.add_argument("--package", help="Selected package/footprint to check against verified packages")
+    p_tc.add_argument("--imu-rot", type=float, help="Requested IMU rotation deg")
+    p_tc.add_argument("--live-library-verified", action="store_true", help="Assert live LIB_Device pinout check completed")
+    p_tc.add_argument("--text", action="store_true")
+    p_tc.set_defaults(func=cmd_template_check)
+
+    p_sp = sub.add_parser("spice-report", help="Analyze optional SPICE op/transient/sweep waveforms (#23)")
+    p_sp.add_argument("file", help="SPICE simulation spec/waveform JSON")
+    p_sp.add_argument("--live-ngspice", action="store_true", help="Attempt live ngspice execution if installed")
+    p_sp.add_argument("--text", action="store_true")
+    p_sp.set_defaults(func=cmd_spice_report)
 
     return p
 

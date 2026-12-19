@@ -1,0 +1,113 @@
+{
+  "schemaVersion": "pcb-circuit-template/1.0",
+  "templateId": "ne555_timing_led_driver",
+  "title": "NE555 Astable Timing & NPN LED Driver Block",
+  "redistributable": true,
+  "ports": [
+    { "name": "VCC", "pinRole": "power_supply_in" },
+    { "name": "GND", "pinRole": "ground_return" },
+    { "name": "ENABLE", "pinRole": "active_high_reset_control" }
+  ],
+  "localNets": ["DIS", "TRIG_THR", "CTRL", "OSC_OUT", "BASE_DRV", "LED_ANODE", "LED_CATH", "EMIT_FB"],
+  "sensitiveNets": ["TRIG_THR", "DIS", "CTRL"],
+  "applicableDevices": [
+    { "mpn": "NE555DR", "package": "SOIC-8_3.9x4.9mm_P1.27mm", "manufacturer": "TI" },
+    { "mpn": "LMC555CM", "package": "SOIC-8_3.9x4.9mm_P1.27mm", "manufacturer": "TI" }
+  ],
+  "supplyRangeV": { "min": 4.5, "nominal": 5.0, "max": 15.0 },
+  "peripherals": [
+    {
+      "roleId": "U_TIMER",
+      "isPrimaryDevice": true,
+      "valueSpec": "NE555 Timer IC",
+      "package": "SOIC-8_3.9x4.9mm_P1.27mm",
+      "pinNetRoles": { "1": "GND", "2": "TRIG_THR", "3": "OSC_OUT", "4": "ENABLE", "5": "CTRL", "6": "TRIG_THR", "7": "DIS", "8": "VCC" }
+    },
+    {
+      "roleId": "C_DEC_LOCAL",
+      "valueSpec": "100nF X7R >=16V",
+      "package": "C0603",
+      "pinNetRoles": { "1": "VCC", "2": "GND" }
+    },
+    {
+      "roleId": "C_CTRL_BYP",
+      "valueSpec": "10nF X7R >=16V",
+      "package": "C0603",
+      "pinNetRoles": { "1": "CTRL", "2": "GND" }
+    },
+    {
+      "roleId": "R_TIMING_A",
+      "valueSpec": "10k 1%",
+      "package": "R0603",
+      "pinNetRoles": { "1": "VCC", "2": "DIS" }
+    },
+    {
+      "roleId": "R_TIMING_B",
+      "valueSpec": "47k 1%",
+      "package": "R0603",
+      "pinNetRoles": { "1": "DIS", "2": "TRIG_THR" }
+    },
+    {
+      "roleId": "C_TIMING",
+      "valueSpec": "10uF >=16V (check DC bias derating)",
+      "package": "C0805",
+      "pinNetRoles": { "1": "TRIG_THR", "2": "GND" }
+    },
+    {
+      "roleId": "R_BASE",
+      "valueSpec": "4.7k",
+      "package": "R0603",
+      "pinNetRoles": { "1": "OSC_OUT", "2": "BASE_DRV" }
+    },
+    {
+      "roleId": "Q_LED_DRV",
+      "valueSpec": "NPN General Purpose Transistor",
+      "package": "SOT-23-3",
+      "pinNetRoles": { "1": "BASE_DRV", "2": "EMIT_FB", "3": "LED_CATH" }
+    },
+    {
+      "roleId": "R_EMIT",
+      "valueSpec": "100R",
+      "package": "R0603",
+      "pinNetRoles": { "1": "EMIT_FB", "2": "GND" }
+    },
+    {
+      "roleId": "R_LED_LIM",
+      "valueSpec": "330R",
+      "package": "R0603",
+      "pinNetRoles": { "1": "VCC", "2": "LED_ANODE" }
+    },
+    {
+      "roleId": "D_LED",
+      "valueSpec": "Indicator LED",
+      "package": "LED0805",
+      "pinNetRoles": { "1": "LED_ANODE", "2": "LED_CATH" }
+    }
+  ],
+  "relativePlacementConstraints": [
+    { "fromRole": "C_DEC_LOCAL", "toRole": "U_TIMER", "method": "routed_copper_path", "maxMm": 5.0, "rationale": "Bypass bipolar NE555 shoot-through current spikes close to pin 8/1" },
+    { "fromRole": "C_TIMING", "toRole": "U_TIMER", "method": "pad_center_to_center", "maxMm": 10.0, "rationale": "Keep high-Z timing node compact and isolated from OSC_OUT/LED switching current" }
+  ],
+  "keepouts": [
+    { "zone": "under_timing_node", "layers": ["top"], "reason": "Avoid routing OSC_OUT or switching power traces parallel to TRIG_THR/CTRL" }
+  ],
+  "mandatoryChecks": [
+    "Re-query LIB_Device live to confirm NE555/Q_LED_DRV/D_LED exact pinout and LED cathode mark",
+    "Verify decoupling capacitor voltage rating >= 2x VCC and MLCC DC-bias derating on C_TIMING",
+    "Confirm bipolar NE555 shoot-through decoupling (100nF + bulk) on shared power rails"
+  ],
+  "datasheetRefs": [
+    { "document": "TI NE555 Precision Timers (SLFS022I)", "version": "Rev I (2014)", "page": 18, "note": "Layout guidelines & bypass capacitor placement" },
+    { "document": "TI LMC555 CMOS Timer (SNAS558M)", "version": "Rev M (2016)", "page": 18, "note": "Absolute/operating VDD <= 15 V and bypass layout" }
+  ],
+  "evidence": {
+    "datasheetReference": "verified_against_SLFS022I_RevI",
+    "ruleCheck": "offline_schema_and_constraint_validated",
+    "simulation": "optional_transient_sweep_supported",
+    "hardwareBenchVerified": false,
+    "unverifiedItems": [
+      "Physical prototype oscillation frequency vs MLCC DC-bias derating",
+      "Actual LED luminous intensity and transistor thermal rise on target enclosure"
+    ]
+  }
+}
