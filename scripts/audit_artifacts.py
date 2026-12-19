@@ -13,6 +13,11 @@ Subcommands:
   diff                 Semantic hardware diff across .eprj3 V3 logs (handles |||, multi-DOCHEAD, ATTR join)
   pinmap               Export MCU pin assignments to JSON, C header (board_pins.h), or Markdown
   manifest             Generate deterministic SHA256 release_manifest.json for a release folder
+  snapshot-check       Normalize & validate a pcb-geometry-snapshot/1.0 (or legacy pcb_baseline) JSON
+  constraints-check    Validate traceable PCB constraints (pcb-constraints/1.0) & detect conflicts/stale refs
+  trace-audit          Analyze per-layer copper connectivity, real trace length, detour ratio, vias & branches
+  pcb-score            Compute CP3/CP4 hard gates, coverage-separated conservative/verified scores & deductions
+  pcb-compare          Compare multiple pcb-score/1.0 reports with strict anti-gaming comparability gates
 """
 
 from __future__ import annotations
@@ -29,6 +34,22 @@ import sys
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from pcb_eval import (  # noqa: E402
+    analyze_traces,
+    compare_pcb_candidates,
+    format_compare_text,
+    format_score_text,
+    load_constraints,
+    load_pcb_snapshot,
+    score_pcb,
+    validate_constraints,
+    validate_snapshot,
+)
 
 MAX_ZIP_MEMBER_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap against zip bombs
 
@@ -961,6 +982,9 @@ def _load_pcb_baseline(path: Path) -> Dict[str, Any]:
     ox = _require_finite_float(ox_raw, "origin.x") * scale
     oy = _require_finite_float(oy_raw, "origin.y") * scale
 
+    rot_conv = str(raw.get("rotationConvention") or "ccw_deg").strip().lower()
+    if rot_conv not in ("ccw_deg", "cw_deg"):
+        raise ValueError(f"Unsupported PCB baseline rotationConvention '{rot_conv}' (expected 'ccw_deg' or 'cw_deg')")
     bottom_mirror = str(raw.get("bottomMirrorConvention") or "none").strip().lower()
     if bottom_mirror not in VALID_BOTTOM_MIRRORS:
         raise ValueError(
@@ -996,12 +1020,20 @@ def _load_pcb_baseline(path: Path) -> Dict[str, Any]:
         x_mm: Optional[float] = None
         y_mm: Optional[float] = None
         rot_deg: Optional[float] = None
-        if c.get("x") is not None:
+        if c.get("xMm") is not None:
+            x_mm = _require_finite_float(c["xMm"], f"{des}.xMm")
+        elif c.get("x") is not None:
             x_mm = _require_finite_float(c["x"], f"{des}.x") * scale - ox
-        if c.get("y") is not None:
+        if c.get("yMm") is not None:
+            y_mm = _require_finite_float(c["yMm"], f"{des}.yMm")
+        elif c.get("y") is not None:
             y_mm = _require_finite_float(c["y"], f"{des}.y") * scale - oy
-        if c.get("rotation") is not None:
+        if c.get("rotationDeg") is not None:
+            rot_deg = _require_finite_float(c["rotationDeg"], f"{des}.rotationDeg")
+        elif c.get("rotation") is not None:
             rot_deg = _require_finite_float(c["rotation"], f"{des}.rotation")
+        if rot_deg is not None and rot_conv == "cw_deg":
+            rot_deg = (-rot_deg) % 360.0
         zero_off = _require_finite_float(
             c.get("zeroAngleOffsetDeg") if c.get("zeroAngleOffsetDeg") is not None else c.get("zeroAngleOffset", 0.0),
             f"{des}.zeroAngleOffsetDeg",
@@ -2364,6 +2396,169 @@ def cmd_manifest(args: argparse.Namespace) -> int:
     return emit(payload, args.text, text_lines)
 
 
+# ----------------------------------------- PCB evaluation & scoring (v2.2) ---
+
+
+def cmd_snapshot_check(args: argparse.Namespace) -> int:
+    rep = validate_snapshot(Path(args.file), strict=args.strict)
+    snap = rep["snapshot"]
+    if args.emit_normalized:
+        out_p = Path(args.emit_normalized)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(snap, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    payload = {
+        "ok": rep["ok"],
+        "command": "snapshot-check",
+        "schemaVersion": rep["schemaVersion"],
+        "contentDigest": rep["contentDigest"],
+        "originalUnit": rep["originalUnit"],
+        "originMm": rep["originMm"],
+        "completeness": rep["completeness"],
+        "failCount": len(rep["fails"]),
+        "warnCount": len(rep["warnings"]),
+        "fails": rep["fails"],
+        "warnings": rep["warnings"],
+    }
+    if args.include_snapshot:
+        payload["snapshot"] = snap
+    if args.emit_normalized:
+        payload["normalizedOut"] = Path(args.emit_normalized).as_posix()
+
+    comp = rep["completeness"]
+    text_lines = [
+        f"PCB Snapshot Check ({rep['schemaVersion']}): {'PASS' if rep['ok'] else 'FAIL'}",
+        f"  Digest: {rep['contentDigest'][:16]}... | Unit: {rep['originalUnit']} -> mm | Origin: {rep['originMm']}",
+        f"  Complete: {comp['complete']} | Present: {len(comp['presentSections'])} | Missing: {comp['missingSections']}",
+        f"  Supports: {comp['supportsAnalysis']}",
+    ]
+    for f in rep["fails"]:
+        text_lines.append(f"  [FAIL] {f.get('code')}: {f.get('message') or f}")
+    for w in rep["warnings"]:
+        text_lines.append(f"  [WARN] {w.get('code')}: {w.get('message') or w}")
+    return emit(payload, args.text, text_lines)
+
+
+def cmd_constraints_check(args: argparse.Namespace) -> int:
+    snap = load_pcb_snapshot(Path(args.snapshot)) if args.snapshot else None
+    k_des: Optional[Set[str]] = None
+    k_nets: Optional[Set[str]] = None
+    if args.netlist:
+        nl = parse_netlist(Path(args.netlist))
+        k_des = set(nl["components"].keys())
+        k_nets = set(nl["nets"].keys())
+    rep = validate_constraints(Path(args.file), snapshot=snap, known_designators=k_des, known_nets=k_nets)
+    payload = {
+        "ok": rep["ok"],
+        "command": "constraints-check",
+        "schemaVersion": rep["schemaVersion"],
+        "ruleVersion": rep["ruleVersion"],
+        "boardProfile": rep["boardProfile"],
+        "activeCount": rep["activeCount"],
+        "notApplicableCount": rep["notApplicableCount"],
+        "pendingConflictCount": rep["pendingConflictCount"],
+        "pendingConflicts": rep["pendingConflicts"],
+        "failCount": len(rep["fails"]),
+        "warnCount": len(rep["warnings"]),
+        "fails": rep["fails"],
+        "warnings": rep["warnings"],
+    }
+    text_lines = [
+        f"PCB Constraints Check ({rep['ruleVersion'] or 'unversioned'}): {'PASS' if rep['ok'] else 'FAIL'}",
+        f"  Active: {rep['activeCount']}, N/A: {rep['notApplicableCount']}, PendingConflicts: {rep['pendingConflictCount']}",
+    ]
+    for f in rep["fails"]:
+        text_lines.append(f"  [FAIL] {f.get('code')}: {f.get('message') or f}")
+    for c in rep["pendingConflicts"]:
+        text_lines.append(f"  [CONFLICT] {c.get('code')}: {c.get('message') or c}")
+    for w in rep["warnings"]:
+        text_lines.append(f"  [WARN] {w.get('code')}: {w.get('message') or w}")
+    return emit(payload, args.text, text_lines)
+
+
+def cmd_trace_audit(args: argparse.Namespace) -> int:
+    nets_filter: Optional[List[str]] = None
+    if args.net:
+        nets_filter = []
+        for entry in args.net:
+            nets_filter.extend(tok.strip() for tok in entry.split(",") if tok.strip())
+    pairs_req: Optional[List[Tuple[str, str]]] = None
+    if args.pairs:
+        pairs_req = []
+        for entry in args.pairs:
+            for item in entry.split(","):
+                tok = item.strip()
+                if not tok:
+                    continue
+                if ":" not in tok:
+                    raise ValueError(f"Invalid --pairs item '{tok}' (expected FROM:TO, e.g. JP1.1:U2.4)")
+                a, b = tok.split(":", 1)
+                pairs_req.append((a.strip(), b.strip()))
+    c_data = load_constraints(Path(args.constraints)) if args.constraints else None
+    rep = analyze_traces(
+        Path(args.file),
+        nets_filter=nets_filter,
+        pairs=pairs_req,
+        constraints_data=c_data,
+        detour_threshold=args.detour_threshold,
+        tol_mm=args.tol_mm,
+    )
+    payload = {"command": "trace-audit", **rep}
+    s = rep["summary"]
+    text_lines = [
+        f"Trace Graph Audit: {'PASS' if rep['ok'] else 'FAIL'} (verified={rep['verified']})",
+        (
+            f"  Nets: {s['analyzedNetCount']} | Open: {s['openNetCount']} | "
+            f"PlaneConnected: {s['planeConnectedNetCount']} | FlaggedDetours: {s['flaggedDetourCount']} | "
+            f"GroundSplits: {s['groundSplitCrossingCount']} (verified={s['groundSplitAuditVerified']})"
+        ),
+    ]
+    for pr in rep.get("pairs", [])[:12]:
+        ex = f" exempt={pr['exceptions']}" if pr["exceptions"] else ""
+        text_lines.append(
+            f"  [PAIR] {pr['net']} {pr['from']}->{pr['to']}: status={pr['status']} "
+            f"copper={pr['shortestConnectedPathMm']}mm straight={pr['straightLineMm']}mm "
+            f"detour={pr['detourRatio']}x vias={pr['pathViaCount']}{ex}"
+        )
+    for a in rep.get("anomalies", [])[:15]:
+        text_lines.append(f"  [ANOMALY] {a.get('code')}: {a.get('message')}")
+    return emit(payload, args.text, text_lines)
+
+
+def cmd_pcb_score(args: argparse.Namespace) -> int:
+    ext = json.loads(read_text_auto(Path(args.metrics))) if args.metrics else None
+    w_cfg = json.loads(read_text_auto(Path(args.weights))) if args.weights else None
+    rep = score_pcb(
+        Path(args.snapshot) if args.snapshot else None,
+        constraints_or_path=Path(args.constraints) if args.constraints else None,
+        stage=args.stage,
+        external_metrics=ext,
+        weights=w_cfg,
+        weight_profile=args.weight_profile,
+        rule_version=args.rule_version,
+        design_id=args.design_id,
+        candidate_id=args.candidate_id,
+    )
+    payload = {"command": "pcb-score", **rep}
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return emit(payload, args.text, format_score_text(rep))
+
+
+def cmd_pcb_compare(args: argparse.Namespace) -> int:
+    reports = []
+    for f in args.reports:
+        raw = json.loads(read_text_auto(Path(f)))
+        if not isinstance(raw, dict) or raw.get("schemaVersion") != "pcb-score/1.0":
+            raise ValueError(f"File '{f}' is not a valid pcb-score/1.0 report")
+        reports.append(raw)
+    rep = compare_pcb_candidates(reports)
+    payload = {"command": "pcb-compare", **rep}
+    return emit(payload, args.text, format_compare_text(rep))
+
+
 # ------------------------------------------------------------------ main ----
 
 
@@ -2436,6 +2631,50 @@ def build_parser() -> argparse.ArgumentParser:
     p_mf.add_argument("--out", help="Output manifest JSON file path (excluded from self-hashing)")
     p_mf.add_argument("--text", action="store_true")
     p_mf.set_defaults(func=cmd_manifest)
+
+    p_sc = sub.add_parser("snapshot-check", help="Validate & normalize PCB geometry snapshot (v1.0 or legacy pcb_baseline)")
+    p_sc.add_argument("file", help="PCB snapshot or pcb_baseline JSON path")
+    p_sc.add_argument("--strict", action="store_true", help="Treat missing sections/stale pours/missing pad coords as failures")
+    p_sc.add_argument("--emit-normalized", help="Optional path to write canonical millimeter snapshot JSON")
+    p_sc.add_argument("--include-snapshot", action="store_true", help="Include full normalized snapshot in JSON stdout")
+    p_sc.add_argument("--text", action="store_true")
+    p_sc.set_defaults(func=cmd_snapshot_check)
+
+    p_cc = sub.add_parser("constraints-check", help="Validate traceable PCB layout/routing constraints (pcb-constraints/1.0)")
+    p_cc.add_argument("file", help="Constraints JSON file")
+    p_cc.add_argument("--snapshot", help="Optional PCB snapshot JSON for stale designator/net verification")
+    p_cc.add_argument("--netlist", help="Optional schematic netlist for stale designator/net verification")
+    p_cc.add_argument("--text", action="store_true")
+    p_cc.set_defaults(func=cmd_constraints_check)
+
+    p_ta = sub.add_parser("trace-audit", help="Analyze real copper connectivity, trace length, detour ratio, vias & branches")
+    p_ta.add_argument("file", help="PCB geometry snapshot JSON file")
+    p_ta.add_argument("--net", action="append", help="Filter to specific net(s) (repeatable or comma-separated)")
+    p_ta.add_argument("--pairs", action="append", help="Endpoint pairs FROM:TO (repeatable or comma-separated, e.g. JP1.1:U2.4)")
+    p_ta.add_argument("--constraints", help="Optional pcb-constraints/1.0 JSON for length-matching/pair annotations")
+    p_ta.add_argument("--detour-threshold", type=float, default=1.8, help="Detour ratio screening threshold (default 1.8)")
+    p_ta.add_argument("--tol-mm", type=float, default=0.02, help="Same-layer connection clustering tolerance in mm (default 0.02)")
+    p_ta.add_argument("--text", action="store_true")
+    p_ta.set_defaults(func=cmd_trace_audit)
+
+    p_ps = sub.add_parser("pcb-score", help="Compute CP3/CP4 hard gates, coverage-separated conservative & verified scores")
+    p_ps.add_argument("--snapshot", help="PCB geometry snapshot JSON path")
+    p_ps.add_argument("--constraints", help="Optional pcb-constraints/1.0 JSON path")
+    p_ps.add_argument("--stage", choices=["CP3", "CP4"], default="CP4", help="Evaluation stage (default CP4)")
+    p_ps.add_argument("--metrics", help="Optional external/synthetic metrics JSON path")
+    p_ps.add_argument("--weights", help="Optional category weight overrides JSON path")
+    p_ps.add_argument("--weight-profile", default="default_2layer_v1", help="Weight profile identifier")
+    p_ps.add_argument("--rule-version", help="Override ruleVersion label")
+    p_ps.add_argument("--design-id", help="Override designId label")
+    p_ps.add_argument("--candidate-id", default="candidate", help="Candidate identifier for comparison")
+    p_ps.add_argument("--out", help="Optional output path to save pcb-score/1.0 JSON")
+    p_ps.add_argument("--text", action="store_true")
+    p_ps.set_defaults(func=cmd_pcb_score)
+
+    p_pc = sub.add_parser("pcb-compare", help="Compare 2+ pcb-score/1.0 reports under anti-gaming comparability gates")
+    p_pc.add_argument("reports", nargs="+", help="Two or more pcb-score/1.0 JSON files")
+    p_pc.add_argument("--text", action="store_true")
+    p_pc.set_defaults(func=cmd_pcb_compare)
 
     return p
 

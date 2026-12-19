@@ -1,4 +1,4 @@
-# Discovery-First End-to-End Playbooks (`Recipes R1–R8`)
+# Discovery-First End-to-End Playbooks (`Recipes R1–R9`)
 
 > **4-Step Discipline for Every Recipe**:
 > 1. Confirm live method signatures on the installed client (`doc api --class-name <C> --method-name <m>`).
@@ -194,3 +194,18 @@
    python3 "<skill-dir>/scripts/audit_artifacts.py" pinmap "<netlist.json>" --mcu U1 --format md --out "<out>/pinmap.md"
    ```
 3. **Verify**: Review generated C macro names and cross-check critical bus assignments (`SWD`, `UART`, `I2C`, `SPI`, `USB`, `BOOT0`) with the firmware engineer.
+
+---
+
+## R9. Objective PCB Snapshot, Trace Audit & CP3/CP4 Quality Scoring (离线客观评估闭环)
+1. **Verify APIs**: `PCB_Document.getCanvasOrigin`, `PCB_Layer.getStackup`, `PCB_PrimitiveComponent`, `PCB_PrimitivePad`, `PCB_PrimitiveLine` (tracks), `PCB_PrimitiveArc`, `PCB_PrimitiveVia`, `PCB_PrimitivePour`, `PCB_PrimitiveRegion`, `PCB_Drc.checkDetailed`.
+2. **Pre-flight**: Record `pcb-constraints/1.0` before CP3 (human-confirmed datasheet & mechanical locks; never promote unverified auto-extracted rules to `hard`) and paginate live PCB geometry into `pcb-geometry-snapshot/1.0` with `extraction.expectedCounts` (see `references/pcb-evaluation-and-scoring.md`).
+3. **Evaluate & Compare Offline**:
+   ```bash
+   python3 "<skill-dir>/scripts/audit_artifacts.py" snapshot-check "<tmp/pcb_snapshot.json>" --strict --text
+   python3 "<skill-dir>/scripts/audit_artifacts.py" constraints-check "<constraints.json>" --snapshot "<tmp/pcb_snapshot.json>" --text
+   python3 "<skill-dir>/scripts/audit_artifacts.py" trace-audit "<tmp/pcb_snapshot.json>" --constraints "<constraints.json>" --text
+   python3 "<skill-dir>/scripts/audit_artifacts.py" pcb-score --snapshot "<tmp/pcb_snapshot.json>" --constraints "<constraints.json>" --stage CP4 --candidate-id revA --out "<tmp/score_a.json>" --text
+   python3 "<skill-dir>/scripts/audit_artifacts.py" pcb-compare "<tmp/score_a.json>" "<tmp/score_b.json>" --text
+   ```
+4. **Gate**: Never auto-select a candidate with `hardFailCount > 0`, `hardUnknownCount > 0`, or `evidenceComparable: false`.

@@ -10,7 +10,7 @@ Built on top of [`easyeda/easyeda-cli-skill`](https://github.com/easyeda/easyeda
 - **Thin Always-Loaded Kernel (`SKILL.md` ~100 lines)**: Slashes baseline context overhead by ~81% while loading domain guides on demand from `references/`.
 - **Two-Tier Dependency Contract**:
   - **Tier 0 (Zero Dependencies — Pure Bash or Native Windows PowerShell 5.1+)**: `detect-easyeda-cli.{sh,ps1,cmd}` and `eda-run.{sh,ps1}` (EPIPE-safe execution, UTF-8 Win32-safe `--code-file` invoke, recursive `format validate`, safe CLI-session cleanup).
-  - **Tier 1 (Optional Python 3.8+ Stdlib Only — Zero `pip` Installs)**: `scripts/audit_artifacts.py` for offline `netlist` (native `pinInfoMap` + `pins` + Protel2), strict `bom-cpl` (UTF-16LE TSV & UTF-8 CSV + optional `--pcb-ref`), `pcb-audit` (pad-net & orientation baseline parity), `component-integrity` (Source update association guard), `gerber` (MM/INCH auto-parse), `.eprj3` semantic `diff`, MCU `pinmap` (`board_pins.h`), and SHA256 `manifest` generation.
+  - **Tier 1 (Optional Python 3.8+ Stdlib Only — Zero `pip` Installs)**: `scripts/audit_artifacts.py` (+ `scripts/pcb_eval/`) for offline `netlist` (native `pinInfoMap` + `pins` + Protel2), strict `bom-cpl` (UTF-16LE TSV & UTF-8 CSV + optional `--pcb-ref`), `pcb-audit`, `component-integrity`, `gerber`, `.eprj3` semantic `diff`, MCU `pinmap`, SHA256 `manifest`, plus objective PCB evaluation (`snapshot-check`, `constraints-check`, `trace-audit`, `pcb-score`, `pcb-compare`).
 - **Discovery-First Hardware Guardrails**: Strictly queries the installed client's `--help` and `doc api` / `doc format`, enforces Source API barriers & PCB command groups, prevents fabricated LCSC parts, blocks silent order-upload APIs (`place*Order` / `get*OrderUrl`), and enforces 4-Gate manufacturing sign-off.
 
 ---
@@ -55,14 +55,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.claude\skills\easyed
 | `SKILL.md` | Thin always-loaded routing kernel & hard redlines |
 | `scripts/detect-easyeda-cli.{sh,ps1,cmd}` | Hardened zero-dep cross-platform client & health detector |
 | `scripts/eda-run.{sh,ps1}` | Zero-dep EPIPE-safe CLI wrapper (`exec`, `invoke`, `validate`, `cleanup-cli-sessions`) |
-| `scripts/audit_artifacts.py` | Optional stdlib-only Python offline auditor (`netlist`, `bom-cpl`, `pcb-audit`, `component-integrity`, `gerber`, `diff`, `pinmap`, `manifest`) |
+| `scripts/audit_artifacts.py` | Optional stdlib-only Python offline auditor & PCB evaluation CLI (`netlist`, `bom-cpl`, `pcb-audit`, `component-integrity`, `gerber`, `diff`, `pinmap`, `manifest`, `snapshot-check`, `constraints-check`, `trace-audit`, `pcb-score`, `pcb-compare`) |
+| `scripts/pcb_eval/` | Stdlib-only PCB evaluation package (`snapshot.py`, `constraints.py`, `trace_graph.py`, `scoring.py`) |
 | `references/api-and-runtime.md` | Source APIs, wait barriers, PCB command groups, error recovery, ZH→EN glossary |
 | `references/schematic-and-parts.md` | LCSC Basic/Extended live search, `10 mil` grid, `getGeometry()`, overlap/ERC/netlist loop |
 | `references/pcb-and-manufacturing.md` | Units, JLC 2/4/6L stackups, `PCB_Drc`, routing/pour, 4-Gate sign-off, Visual QA, SMT/DFM safety |
+| `references/pcb-evaluation-and-scoring.md` | `pcb-geometry-snapshot/1.0`, `pcb-constraints/1.0`, copper trace-graph detour audit, CP3/CP4 scoring & benchmark regression |
 | `references/project-git-and-workflow.md` | `.eprj3` two-way sync, Git/LFS, snapshots, CP1–CP5 human gates, legacy audit, delivery report |
 | `references/mcp-and-ecosystem.md` | MCP `stdio`/`http` config templates, CLI vs MCP guide, EasyEDA sibling skills & extensions |
-| `references/recipes.md` | 8 discovery-first end-to-end engineering playbooks (R1–R8) |
-| `tests/` | Offline unit tests (`test_detect.sh`, `test_detect.ps1`, `test_audit_artifacts.py`, `test_runtime_patterns.py`, `check_skill_integrity.py`) |
+| `references/recipes.md` | 9 discovery-first end-to-end engineering playbooks (R1–R9) |
+| `tests/` | Offline unit & benchmark tests (`test_detect.sh`, `test_detect.ps1`, `test_audit_artifacts.py`, `test_runtime_patterns.py`, `test_pcb_*.py`, `test_trace_graph.py`, `fixtures/`, `check_skill_integrity.py`) |
 
 ---
 
@@ -74,7 +76,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.claude\skills\easyed
 
 - **双层依赖契约**：
   - **Tier 0 零依赖核心**（纯 Bash / Windows PowerShell 5.1+）：跨平台客户端探测、健康检查、`EPIPE` 防护执行器、`--code-file` 安全调用、递归 `format validate` 与孤儿 CLI 会话清理。
-  - **Tier 1 可选离线审计器**（仅 Python 3.8+ 标准库，零 `pip` 依赖）：`scripts/audit_artifacts.py` 提供网表语义审查（原生兼容 `pinInfoMap`/`pins`/Protel2）、严格 BOM/CPL 双语交叉校验（原生兼容 UTF-16LE TAB 导出 + 可选 `--pcb-ref` 方向校验）、`pcb-audit`（原理图↔PCB 焊盘网络与贴装基准核对）、`component-integrity`（Source 器件更新关联完整性防丢）、Gerber 层与尺寸预检、`.eprj3` 语义 Diff、MCU 固件引脚头文件（`board_pins.h`）导出与 SHA256 发布清单生成。
+  - **Tier 1 可选离线审计器**（仅 Python 3.8+ 标准库，零 `pip` 依赖）：`scripts/audit_artifacts.py` 与 `scripts/pcb_eval/` 提供网表语义审查、严格 BOM/CPL 双语交叉校验、`pcb-audit`、`component-integrity`、Gerber 预检、`.eprj3` 语义 Diff、MCU 引脚导出、SHA256 发布清单，以及面向 CP3/CP4 的板级几何快照核验（`snapshot-check`）、可追溯约束检查（`constraints-check`）、真实铜路径与绕行分析（`trace-audit`）和防作弊客观质量评分对比（`pcb-score` / `pcb-compare`）。
 - **渐进式加载与硬件安全护栏**：`SKILL.md` 瘦身至 ~100 行核心路由，按任务按需读取 `references/`；严格遵循“以本机 `--help`/`doc` 为准”，禁止编造立创料号、禁止未经确认调用 `place*Order` / `get*OrderUrl` 下单接口，强制 AC 市电 / `>48V` / 锂电池人工安规停机与四级放行门禁。
 
 ### 快速验证

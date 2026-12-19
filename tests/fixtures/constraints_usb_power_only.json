@@ -1,0 +1,102 @@
+{
+  "schemaVersion": "pcb-constraints/1.0",
+  "ruleVersion": "usb-power-only-1.0",
+  "boardProfile": "2layer_usb_power_only",
+  "constraints": [
+    {
+      "id": "C-LOCK-J1",
+      "target": { "kind": "component", "ref": "J1" },
+      "applicability": { "active": true, "when": "USB-C receptacle fixed on left enclosure wall" },
+      "unit": "mm",
+      "measurementMethod": "locked_position",
+      "bounds": { "xMm": 1.8, "yMm": 18.0, "layer": "top", "rotationDeg": 0.0, "tolMm": 0.15, "tolDeg": 1.0 },
+      "category": "user_mechanical_lock",
+      "severity": "hard",
+      "source": { "origin": "user_spec", "title": "Enclosure CAD Datum Rev A", "document": "mech_icd_revA.pdf", "page": 2 },
+      "confirmationStatus": "confirmed",
+      "exceptionRationale": ""
+    },
+    {
+      "id": "C-OVH-J1",
+      "target": { "kind": "component", "ref": "J1" },
+      "applicability": { "active": true, "when": "USB-C shell overhangs left PCB edge for enclosure bezel" },
+      "unit": "mm",
+      "measurementMethod": "overhang_limit",
+      "bounds": { "min": 0.0, "max": 1.5 },
+      "category": "user_mechanical_lock",
+      "severity": "hard",
+      "source": { "origin": "user_spec", "title": "USB-C Bezel Clearance Spec", "page": 2 },
+      "confirmationStatus": "confirmed",
+      "exceptionRationale": "Intentional 1.2 mm shell overhang past xmin=0"
+    },
+    {
+      "id": "C-USB-DIFF-NA",
+      "target": { "kind": "net_pair", "ref": ["USB_DP", "USB_DM"] },
+      "applicability": {
+        "active": false,
+        "when": "USB 2.0 data lines populated",
+        "notApplicableReason": "Power-only USB-C board (CC1/CC2 5.1k Rd only); D+/D- pins are not connected"
+      },
+      "unit": "ohm",
+      "measurementMethod": "differential_impedance",
+      "bounds": { "min": 81.0, "max": 99.0, "target": 90.0 },
+      "category": "datasheet_requirement",
+      "severity": "hard",
+      "source": { "origin": "standard", "title": "USB 2.0 Specification Section 7.1.1", "url": "https://www.usb.org/documents", "page": 124 },
+      "confirmationStatus": "confirmed",
+      "exceptionRationale": ""
+    },
+    {
+      "id": "C-DEC-CENTER",
+      "target": { "kind": "pad_pair", "ref": { "from": "C1.1", "to": "U1.8", "net": "VCC" } },
+      "applicability": { "active": true, "when": "U1 VCC decoupling placement" },
+      "unit": "mm",
+      "measurementMethod": "pad_center_to_center",
+      "bounds": { "max": 6.0 },
+      "category": "datasheet_requirement",
+      "severity": "advisory",
+      "source": { "origin": "datasheet", "title": "NE555 Precision Timer Datasheet", "document": "SLFS022I", "page": 18 },
+      "confirmationStatus": "confirmed",
+      "exceptionRationale": ""
+    },
+    {
+      "id": "C-DEC-EDGE",
+      "target": { "kind": "pad_pair", "ref": { "from": "C1.1", "to": "U1.8", "net": "VCC" } },
+      "applicability": { "active": true, "when": "U1 VCC decoupling pad-edge clearance check" },
+      "unit": "mm",
+      "measurementMethod": "pad_edge_to_edge",
+      "bounds": { "max": 5.0 },
+      "category": "engineering_guideline",
+      "severity": "advisory",
+      "source": { "origin": "app_note", "title": "Local Decoupling Placement Guideline", "page": 4 },
+      "confirmationStatus": "confirmed",
+      "exceptionRationale": ""
+    },
+    {
+      "id": "C-DEC-COPPER",
+      "target": { "kind": "pad_pair", "ref": { "from": "C1.1", "to": "U1.8", "net": "VCC" } },
+      "applicability": { "active": true, "when": "U1 VCC decoupling routed copper path length" },
+      "unit": "mm",
+      "measurementMethod": "routed_copper_path",
+      "bounds": { "max": 8.0 },
+      "category": "datasheet_requirement",
+      "severity": "hard",
+      "source": { "origin": "datasheet", "title": "NE555 Precision Timer Datasheet", "document": "SLFS022I", "page": 18 },
+      "confirmationStatus": "confirmed",
+      "exceptionRationale": ""
+    },
+    {
+      "id": "C-FAB-TRACE-MIN",
+      "target": { "kind": "net", "ref": "VCC" },
+      "applicability": { "active": true, "when": "JLCPCB 2-layer economic tier power trace width" },
+      "unit": "mm",
+      "measurementMethod": "track_width",
+      "bounds": { "min": 0.4 },
+      "category": "manufacturing_limit",
+      "severity": "hard",
+      "source": { "origin": "jlc_process", "title": "JLCPCB 2-Layer Capabilities & Power Width", "url": "https://jlcpcb.com/capabilities/pcb-capabilities" },
+      "confirmationStatus": "confirmed",
+      "exceptionRationale": ""
+    }
+  ]
+}

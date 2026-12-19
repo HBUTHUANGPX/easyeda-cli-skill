@@ -40,7 +40,7 @@ All PCB design rules live under **`PCB_Drc`** (there is no `PCB_DesignRule` clas
 ## 4. Placement, Hybrid Routing, Copper Pour & DFM Hygiene
 
 - **Placement Order & Measurement Discipline**: Locked mechanicals/connectors → Core MCU centered and rotated to minimize ratline crossings (`PCB_Document.getRatlines()`) → Power stage isolated near input → Decoupling caps close to IC supply pins (guideline `~2 mm`, always prioritize IC datasheet requirements!) → Crystal close to MCU clock pins (guideline `~5 mm`) → Peripherals grouped near their connectors.
-  - **Always specify how layout distances are measured** (pad-center-to-pad-center vs pad-edge-to-pad-edge vs routed copper trace + return loop length) and document constraint source & exception rationale at CP3/CP4; a fixed rule-of-thumb distance alone never proves or disproves electrical performance.
+  - **Always specify how layout distances are measured** (pad-center-to-pad-center vs pad-edge-to-pad-edge vs routed copper trace + return loop length) and document constraint source & exception rationale at CP3/CP4; a fixed rule-of-thumb distance alone never proves or disproves electrical performance. For structured `pcb-constraints/1.0` files, `pcb-geometry-snapshot/1.0` exports, real copper detour analysis, and CP3/CP4 scoring, see `references/pcb-evaluation-and-scoring.md`.
 - **Critical Subcircuit Layout Redlines**:
   - **Buck/Boost DC-DC**: Minimize hot switching loop (input cap → switch/IC → inductor → output cap); keep SW node short and wide; do not route sensitive signals under the inductor.
   - **Crystal**: Keep trace pair short and symmetric; keep ground plane clean underneath; avoid crossing digital/power traces.

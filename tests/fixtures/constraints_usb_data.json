@@ -1,0 +1,72 @@
+{
+  "schemaVersion": "pcb-constraints/1.0",
+  "ruleVersion": "usb-data-1.0",
+  "boardProfile": "4layer_usb_data",
+  "constraints": [
+    {
+      "id": "C-USB-IMP-90",
+      "target": { "kind": "net_pair", "ref": ["USB_DP", "USB_DM"] },
+      "applicability": { "active": true, "when": "USB 2.0 FS/HS data channel active" },
+      "unit": "ohm",
+      "measurementMethod": "differential_impedance",
+      "bounds": { "min": 81.0, "max": 99.0, "target": 90.0 },
+      "category": "datasheet_requirement",
+      "severity": "hard",
+      "source": { "origin": "standard", "title": "USB 2.0 Specification Section 7.1.1", "url": "https://www.usb.org/documents", "page": 124 },
+      "confirmationStatus": "confirmed",
+      "exceptionRationale": ""
+    },
+    {
+      "id": "C-USB-LEN-MATCH",
+      "target": { "kind": "net_pair", "ref": ["USB_DP", "USB_DM"] },
+      "applicability": { "active": true, "when": "USB 2.0 differential pair skew control" },
+      "unit": "mm",
+      "measurementMethod": "length_mismatch",
+      "bounds": { "max": 1.0 },
+      "category": "datasheet_requirement",
+      "severity": "hard",
+      "source": { "origin": "app_note", "title": "High-Speed USB Platform Design Guidelines", "document": "AN-USB-HS", "page": 9 },
+      "confirmationStatus": "confirmed",
+      "exceptionRationale": ""
+    },
+    {
+      "id": "C-DEC-CENTER",
+      "target": { "kind": "pad_pair", "ref": { "from": "C1.1", "to": "U1.1", "net": "VDD_3V3" } },
+      "applicability": { "active": true, "when": "MCU VDD decoupling pad-center distance" },
+      "unit": "mm",
+      "measurementMethod": "pad_center_to_center",
+      "bounds": { "max": 3.0 },
+      "category": "datasheet_requirement",
+      "severity": "advisory",
+      "source": { "origin": "datasheet", "title": "MCU Hardware Getting Started", "document": "AN-MCU-HW", "page": 12 },
+      "confirmationStatus": "confirmed",
+      "exceptionRationale": ""
+    },
+    {
+      "id": "C-DEC-EDGE",
+      "target": { "kind": "pad_pair", "ref": { "from": "C1.1", "to": "U1.1", "net": "VDD_3V3" } },
+      "applicability": { "active": true, "when": "MCU VDD decoupling pad-edge distance" },
+      "unit": "mm",
+      "measurementMethod": "pad_edge_to_edge",
+      "bounds": { "max": 2.0 },
+      "category": "engineering_guideline",
+      "severity": "advisory",
+      "source": { "origin": "app_note", "title": "MCU Hardware Getting Started", "document": "AN-MCU-HW", "page": 12 },
+      "confirmationStatus": "confirmed",
+      "exceptionRationale": ""
+    },
+    {
+      "id": "C-DEC-COPPER",
+      "target": { "kind": "pad_pair", "ref": { "from": "C1.1", "to": "U1.1", "net": "VDD_3V3" } },
+      "applicability": { "active": true, "when": "MCU VDD decoupling copper path length" },
+      "unit": "mm",
+      "measurementMethod": "routed_copper_path",
+      "bounds": { "max": 5.0 },
+      "category": "datasheet_requirement",
+      "severity": "hard",
+      "source": { "origin": "datasheet", "title": "MCU Hardware Getting Started", "document": "AN-MCU-HW", "page": 12 },
+      "confirmationStatus": "confirmed",
+      "exceptionRationale": ""
+    }
+  ]
+}
