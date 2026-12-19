@@ -21,8 +21,10 @@ import math
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from .sensor_layout import audit_sensor_layout
 from .snapshot import load_pcb_snapshot
 from .trace_graph import _dist
+from .via_in_pad import audit_via_in_pad
 
 ASSEMBLY_SCHEMA_VERSION = "pcb-mechanical-assembly/1.0"
 VALID_PROFILES = {"standard", "hand_solder", "smt_production", "robot_board"}
@@ -586,6 +588,28 @@ def audit_mechanical_assembly(
             }
         )
 
+    # 5) Sensor layout (dual-IMU lever arm & magnetometer material) + DRC-independent Via-in-Pad (#33, #34)
+    sensor_rep = audit_sensor_layout(snap, mechanical_specs=specs) if (
+        prof == "robot_board"
+        or specs.get("imuAxisSpecs")
+        or specs.get("imuSensors")
+        or specs.get("imus")
+        or specs.get("magnetometerSpecs")
+        or specs.get("magnetometers")
+        or specs.get("motionEnvelope")
+        or snap.get("magnetometerSpecs")
+        or snap.get("imuSensors")
+    ) else None
+    if sensor_rep:
+        for sf in sensor_rep.get("findings") or []:
+            findings.append(sf)
+        for smr in sensor_rep.get("manualReviewItems") or []:
+            manual_review_items.append(smr)
+
+    vip_rep = audit_via_in_pad(snap, fabrication_process=specs.get("fabricationProcess"))
+    for vf in vip_rep.get("findings") or []:
+        findings.append(vf)
+
     error_cnt = sum(1 for f in findings if f.get("severity") == "error")
     warn_cnt = sum(1 for f in findings if f.get("severity") == "warning")
     svg_preview = _render_silk_preview_svg(board_bb, silk_suggestions) if silk_suggestions else None
@@ -609,10 +633,13 @@ def audit_mechanical_assembly(
             "errorCount": error_cnt,
             "warningCount": warn_cnt,
             "heightViolationCount": height_violation_count,
+            "viaInPadFindingCount": vip_rep["summary"]["findingCount"],
             "silkscreenSuggestionCount": len(silk_suggestions),
             "manualReviewCount": len(manual_review_items),
         },
         "findings": findings,
+        "viaInPadAudit": vip_rep,
+        "sensorLayoutAudit": sensor_rep,
         "silkscreenSuggestions": silk_suggestions,
         "silkscreenPreviewSvg": svg_preview,
         "manualReviewItems": manual_review_items,

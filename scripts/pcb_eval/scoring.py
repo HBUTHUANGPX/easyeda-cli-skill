@@ -32,7 +32,9 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .constraints import _finite as _opt_finite, _norm_layer_str, validate_constraints
-from .snapshot import load_pcb_snapshot
+from .decoupling import analyze_decoupling_pairing
+from .net_roles import classify_pcb_nets
+from .snapshot import CORE_GEOMETRY_SECTIONS, load_pcb_snapshot
 from .trace_graph import (
     GND_NET_RX,
     POWER_NET_RX,
@@ -46,14 +48,50 @@ from .trace_graph import (
 )
 
 SCORING_SCHEMA_VERSION = "pcb-score/1.0"
+DEFAULT_RULE_VERSION = "builtin-2.0"
+LEGACY_RULE_VERSION = "builtin-1.0"
 VALID_STAGES = {"CP3", "CP4"}
 HARD_STATUSES = {"pass", "fail", "unknown", "not_applicable"}
 VALID_DIRECTIONS = {"lower_is_better", "higher_is_better"}
+VALID_APPLICABILITY_STATES = {
+    "verified_pass",
+    "verified_fail",
+    "undeclared",
+    "required_missing_evidence",
+    "explicitly_not_applicable",
+    "waived",
+}
 
-CRITICAL_SIGNAL_RX = re.compile(
-    r"(?:CLK|CLOCK|OSC|XTAL|RST|RESET|USB_D|D[PM]$|CAN_|SPI_|I2C_|SDA|SCL|UART_|SWD|JTAG|CTRL|TRIG|OUT\d*|DIFF|RF|ANT)",
-    re.IGNORECASE,
-)
+BOARD_PROFILE_SPECS: Dict[str, Dict[str, Any]] = {
+    "robot_board_4layer": {
+        "expectedMinLayers": 4,
+        "recommendedWeightProfile": "default_4layer_v1",
+        "requiredEvidence": [
+            {"id": "datasheet_constraints", "description": "Traceable datasheet/board constraints file"},
+            {"id": "mounting_tolerance", "description": "Mechanical mounting hole & enclosure tolerance evidence"},
+            {"id": "sync_timing_budget", "description": "Sensor/bus synchronization timing or skew budget"},
+            {"id": "non_magnetic_bom_evidence", "description": "Non-magnetic material evidence for magnetometer-adjacent BOM items"},
+        ],
+    },
+    "mocap_imu_4layer": {
+        "expectedMinLayers": 4,
+        "recommendedWeightProfile": "default_4layer_v1",
+        "requiredEvidence": [
+            {"id": "datasheet_constraints", "description": "Traceable datasheet/board constraints file"},
+            {"id": "mounting_tolerance", "description": "Mechanical mounting hole & enclosure tolerance evidence"},
+            {"id": "sync_timing_budget", "description": "Dual-IMU FSYNC / SPI / CAN timing budget"},
+            {"id": "non_magnetic_bom_evidence", "description": "Non-magnetic capacitor & fastener material evidence"},
+        ],
+    },
+    "production_4layer": {
+        "expectedMinLayers": 4,
+        "recommendedWeightProfile": "default_4layer_v1",
+        "requiredEvidence": [
+            {"id": "datasheet_constraints", "description": "Traceable datasheet/board constraints file"},
+            {"id": "mounting_tolerance", "description": "Mechanical mounting & fabrication clearance specification"},
+        ],
+    },
+}
 
 DEFAULT_CATEGORY_WEIGHTS: Dict[str, float] = {
     "placement": 20.0,
@@ -62,6 +100,23 @@ DEFAULT_CATEGORY_WEIGHTS: Dict[str, float] = {
     "general_routing": 15.0,
     "mechanical_assembly": 15.0,
     "silkscreen": 5.0,
+}
+
+DEFAULT_4LAYER_WEIGHTS: Dict[str, float] = {
+    "placement": 20.0,
+    "critical_paths": 25.0,
+    "return_path": 22.0,
+    "general_routing": 13.0,
+    "mechanical_assembly": 15.0,
+    "silkscreen": 5.0,
+}
+
+RETURN_EVENT_SEVERITY_WEIGHT: Dict[str, float] = {
+    "slot_crossing": 1.0,
+    "copper_break": 0.85,
+    "remote_reference_only": 0.75,
+    "adjacent_antipad": 0.35,
+    "same_net_via_exit": 0.0,
 }
 
 
@@ -108,6 +163,65 @@ def _piecewise_higher_is_better(val: float, worst: float, best: float) -> float:
     if abs(best - worst) <= 1e-12:
         return 0.0
     return (val - worst) / (best - worst)
+
+
+def _rational_decay_lower_is_better(val: float, half_scale: float) -> Tuple[float, float, bool, Optional[str]]:
+    """
+    Issue #29 smooth non-saturating decay curve for count/risk-load metrics:
+      S(x) = 1 / (1 + x / half_scale)   for x >= 0
+      |dS/dx| = (1 / half_scale) / (1 + x / half_scale)^2
+    Preserves monotonic discrimination across wide board-level issue counts
+    (e.g., 41 -> 35 -> 10 -> 3 -> 1 -> 0) without collapsing to 0 at 3 or 5!
+    Returns (normalized_score, abs_derivative, low_slope_tail, saturation_reason).
+    """
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite metric value {val!r}")
+    k = max(1e-6, float(half_scale))
+    if val <= 0.0:
+        return 1.0, 1.0 / k, False, None
+    denom = 1.0 + (val / k)
+    score = 1.0 / denom
+    deriv = (1.0 / k) / (denom * denom)
+    tail_sat = score < 0.05
+    sat_reason = f"Value {val:.2f} entered low-slope tail (<5% normalized score); use secondary risk-load tie-breaker" if tail_sat else None
+    return score, deriv, tail_sat, sat_reason
+
+
+def _score_count_metric(
+    val: float,
+    weight: float,
+    *,
+    legacy_worst: float,
+    half_scale: float,
+    use_legacy_curve: bool,
+) -> Tuple[float, Dict[str, Any], float, bool, Optional[str]]:
+    """
+    Evaluate a lower-is-better count/risk-load metric under either v2 rational decay
+    (default, Issue #29) or legacy v1 piecewise linear (replay mode).
+    Returns (normalized_score, curve_dict, marginal_pts_per_unit, saturated, saturation_reason).
+    """
+    if use_legacy_curve:
+        ns = _piecewise_lower_is_better(val, 0.0, legacy_worst)
+        sat = val >= legacy_worst
+        deriv = 0.0 if (sat or val < 0.0) else (1.0 / max(legacy_worst, 1e-6))
+        curve = {
+            "type": "piecewise_linear",
+            "curveVersion": "legacy_linear_v1",
+            "best": 0.0,
+            "worst": legacy_worst,
+        }
+        sat_reason = f"Reached legacy linear saturation cap (val={val:.2f} >= worst={legacy_worst})" if sat else None
+        return ns, curve, _r4(deriv * weight), sat, sat_reason
+
+    ns, deriv, sat, sat_reason = _rational_decay_lower_is_better(val, half_scale)
+    curve = {
+        "type": "rational_decay",
+        "curveVersion": "rational_decay_v2",
+        "best": 0.0,
+        "halfScale": _r4(half_scale),
+        "formula": "1 / (1 + x / halfScale)",
+    }
+    return ns, curve, _r4(deriv * weight), sat, sat_reason
 
 
 def _angle_diff_deg(a: float, b: float) -> float:
@@ -320,11 +434,15 @@ def _evaluate_hard_gates(
     constraints_rep: Optional[Dict[str, Any]],
     trace_rep: Optional[Dict[str, Any]],
     external_metrics: Dict[str, Any],
-) -> Tuple[List[Dict[str, Any]], Set[str]]:
+    *,
+    board_profile: Optional[str] = None,
+    required_evidence: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Tuple[List[Dict[str, Any]], Set[str], Dict[str, Any]]:
     """
-    Evaluate stage-appropriate hard gates.
-    Returns (hard_gates_list, hard_penalized_issue_keys) so soft metrics do not
-    double-penalize the exact same hard-gate violation.
+    Evaluate stage-appropriate hard gates with Issue #30 four-state applicability
+    tracking (`undeclared`, `required_missing_evidence`, `explicitly_not_applicable`,
+    `waived`, plus `verified_pass`/`verified_fail`).
+    Returns (hard_gates_list, hard_penalized_issue_keys, evidence_audit_summary).
     """
     gates: List[Dict[str, Any]] = []
     penalized_keys: Set[str] = set()
@@ -375,16 +493,148 @@ def _evaluate_hard_gates(
             )
 
     # 2) constraints_valid (unresolved pendingConflicts MUST block autoSelectEligible as 'unknown'!)
-    if constraints_rep is None:
-        gates.append(
-            {
-                "id": "hard.constraints_valid",
-                "status": "not_applicable",
-                "required": False,
-                "reason": "No external constraints file supplied",
-                "violations": [],
+    # Check whether board profile or explicit required_evidence requires a constraints file!
+    eff_profile = str(
+        board_profile
+        or (constraints_rep.get("boardProfile") if isinstance(constraints_rep, dict) else "")
+        or (snap.get("boardProfile") if isinstance(snap, dict) else "")
+        or ""
+    ).strip().lower()
+    profile_spec = BOARD_PROFILE_SPECS.get(eff_profile)
+
+    # Merge required_evidence declarations from profile + snapshot + constraints + caller arg
+    ev_items_map: Dict[str, Dict[str, Any]] = {}
+    if profile_spec:
+        for req_it in profile_spec.get("requiredEvidence") or []:
+            eid = str(req_it["id"]).strip()
+            ev_items_map[eid] = {
+                "id": eid,
+                "description": req_it.get("description", ""),
+                "status": "missing",
+                "source": f"board_profile:{eff_profile}",
+                "reason": f"Required by board profile '{eff_profile}'",
             }
-        )
+
+    def _ingest_req_evidence(items: Any, default_src: str) -> None:
+        if not items:
+            return
+        if isinstance(items, dict):
+            for k, v in items.items():
+                eid = str(k).strip()
+                if not eid:
+                    continue
+                if isinstance(v, dict):
+                    ev_items_map[eid] = {
+                        "id": eid,
+                        "description": str(v.get("description") or ev_items_map.get(eid, {}).get("description") or ""),
+                        "status": str(v.get("status") or "missing").strip().lower(),
+                        "source": str(v.get("source") or default_src),
+                        "reason": str(v.get("reason") or v.get("exceptionRationale") or ""),
+                    }
+                elif isinstance(v, str):
+                    ev_items_map[eid] = {
+                        "id": eid,
+                        "description": ev_items_map.get(eid, {}).get("description", ""),
+                        "status": v.strip().lower(),
+                        "source": default_src,
+                        "reason": "",
+                    }
+            return
+        if isinstance(items, list):
+            for it in items:
+                if isinstance(it, str) and it.strip():
+                    eid = it.strip()
+                    ev_items_map.setdefault(
+                        eid,
+                        {"id": eid, "description": "", "status": "missing", "source": default_src, "reason": "Declared required evidence"},
+                    )
+                elif isinstance(it, dict) and it.get("id"):
+                    eid = str(it["id"]).strip()
+                    ev_items_map[eid] = {
+                        "id": eid,
+                        "description": str(it.get("description") or ev_items_map.get(eid, {}).get("description") or ""),
+                        "status": str(it.get("status") or "missing").strip().lower(),
+                        "source": str(it.get("source") or default_src),
+                        "reason": str(it.get("reason") or it.get("exceptionRationale") or ""),
+                    }
+
+    if isinstance(snap, dict):
+        _ingest_req_evidence(snap.get("requiredEvidence"), "snapshot.requiredEvidence")
+    if isinstance(constraints_rep, dict):
+        _ingest_req_evidence(constraints_rep.get("requiredEvidence"), "constraints.requiredEvidence")
+    _ingest_req_evidence(required_evidence, "caller.requiredEvidence")
+    if isinstance(external_metrics.get("requiredEvidence"), (list, dict)):
+        _ingest_req_evidence(external_metrics.get("requiredEvidence"), "external_metrics.requiredEvidence")
+
+    # Auto-satisfy datasheet_constraints evidence item if a valid constraints file was supplied
+    if "datasheet_constraints" in ev_items_map:
+        cur_ds_st = ev_items_map["datasheet_constraints"]["status"]
+        if cur_ds_st == "missing" and constraints_rep is not None and constraints_rep.get("ok") and int(constraints_rep.get("pendingConflictCount", 0)) == 0:
+            ev_items_map["datasheet_constraints"]["status"] = "provided"
+            ev_items_map["datasheet_constraints"]["source"] = "constraints_file_verified"
+            ev_items_map["datasheet_constraints"]["reason"] = f"{constraints_rep.get('activeCount', 0)} active constraints verified"
+
+    def _has_reason(it: Dict[str, Any]) -> bool:
+        return bool(str(it.get("reason") or it.get("exceptionRationale") or "").strip())
+
+    ds_ev = ev_items_map.get("datasheet_constraints")
+    ds_st = str((ds_ev or {}).get("status") or "").strip().lower()
+    constraints_explicitly_na = bool(ds_ev and ds_st in ("explicitly_not_applicable", "not_applicable") and _has_reason(ds_ev))
+    constraints_explicitly_waived = bool(ds_ev and ds_st == "waived" and _has_reason(ds_ev))
+    constraints_explicitly_required = bool(ds_ev and not constraints_explicitly_na and not constraints_explicitly_waived)
+
+    if constraints_rep is None:
+        if constraints_explicitly_required:
+            gates.append(
+                {
+                    "id": "hard.constraints_valid",
+                    "status": "unknown",
+                    "required": True,
+                    "applicabilityState": "required_missing_evidence",
+                    "applicabilitySource": ev_items_map["datasheet_constraints"]["source"],
+                    "reason": (
+                        f"Required board/datasheet constraints missing "
+                        f"(declared by {ev_items_map['datasheet_constraints']['source']}); blocks auto-release"
+                    ),
+                    "violations": [],
+                }
+            )
+        elif constraints_explicitly_waived:
+            gates.append(
+                {
+                    "id": "hard.constraints_valid",
+                    "status": "not_applicable",
+                    "required": False,
+                    "applicabilityState": "waived",
+                    "applicabilitySource": ev_items_map["datasheet_constraints"]["source"],
+                    "reason": ev_items_map["datasheet_constraints"].get("reason") or "Constraints waived with documented rationale",
+                    "violations": [],
+                }
+            )
+        elif constraints_explicitly_na:
+            gates.append(
+                {
+                    "id": "hard.constraints_valid",
+                    "status": "not_applicable",
+                    "required": False,
+                    "applicabilityState": "explicitly_not_applicable",
+                    "applicabilitySource": ev_items_map["datasheet_constraints"]["source"],
+                    "reason": ev_items_map["datasheet_constraints"].get("reason") or "Constraints explicitly confirmed not applicable",
+                    "violations": [],
+                }
+            )
+        else:
+            gates.append(
+                {
+                    "id": "hard.constraints_valid",
+                    "status": "not_applicable",
+                    "required": False,
+                    "applicabilityState": "undeclared",
+                    "applicabilitySource": "caller_omitted_constraints",
+                    "reason": "No external constraints file supplied (offline geometric-only comparison; engineering release unverified)",
+                    "violations": [],
+                }
+            )
     else:
         if not constraints_rep.get("ok"):
             gates.append(
@@ -392,6 +642,8 @@ def _evaluate_hard_gates(
                     "id": "hard.constraints_valid",
                     "status": "fail",
                     "required": True,
+                    "applicabilityState": "verified_fail",
+                    "applicabilitySource": "constraints_file",
                     "reason": f"Constraints validation failed with {len(constraints_rep.get('fails', []))} error(s)",
                     "violations": constraints_rep.get("fails", []),
                 }
@@ -402,6 +654,8 @@ def _evaluate_hard_gates(
                     "id": "hard.constraints_valid",
                     "status": "unknown",
                     "required": True,
+                    "applicabilityState": "required_missing_evidence",
+                    "applicabilitySource": "constraints_pending_conflicts",
                     "reason": (
                         f"{constraints_rep['pendingConflictCount']} unresolved multi-source constraint conflict(s) "
                         "await human precedence decision"
@@ -415,6 +669,8 @@ def _evaluate_hard_gates(
                     "id": "hard.constraints_valid",
                     "status": "pass",
                     "required": True,
+                    "applicabilityState": "verified_pass",
+                    "applicabilitySource": "constraints_file",
                     "reason": f"All {constraints_rep.get('activeCount', 0)} active constraints passed validation",
                     "violations": [],
                 }
@@ -425,6 +681,15 @@ def _evaluate_hard_gates(
     if snap and snap.get("mechanicalLocks") is not None:
         for lk in snap["mechanicalLocks"]:
             lock_specs.append({**lk, "source": "snapshot.mechanicalLocks"})
+    cu_cnt_for_locks = None
+    if isinstance(snap, dict):
+        st_obj_lks = snap.get("stackup") or {}
+        st_lks = st_obj_lks.get("layers") or []
+        cu_lks = [ly for ly in st_lks if str(ly.get("type") or "").lower() == "copper"]
+        if cu_lks:
+            cu_cnt_for_locks = len(cu_lks)
+        elif isinstance(st_obj_lks.get("copperLayerCount"), int) and int(st_obj_lks["copperLayerCount"]) >= 1:
+            cu_cnt_for_locks = int(st_obj_lks["copperLayerCount"])
     if constraints_rep:
         for c in constraints_rep.get("constraints") or []:
             app = c.get("applicability") or {}
@@ -441,7 +706,7 @@ def _evaluate_hard_gates(
                     lock_specs.append(
                         {
                             "designator": t["ref"].strip(),
-                            "layer": _norm_layer_str(b.get("layer")),
+                            "layer": _norm_layer_str(b.get("layer"), cu_cnt_for_locks),
                             "xMm": bx,
                             "yMm": by,
                             "rotationDeg": _opt_finite(b.get("rotationDeg")),
@@ -820,15 +1085,56 @@ def _evaluate_hard_gates(
             extra_hard.append(c)
 
     if not extra_hard:
-        gates.append(
-            {
-                "id": "hard.datasheet_constraints",
-                "status": "not_applicable",
-                "required": False,
-                "reason": "No additional active hard datasheet/manufacturing scalar constraints",
-                "violations": [],
-            }
-        )
+        if constraints_rep is None:
+            ds_app_state = (
+                "required_missing_evidence"
+                if constraints_explicitly_required
+                else (
+                    "waived"
+                    if constraints_explicitly_waived
+                    else ("explicitly_not_applicable" if constraints_explicitly_na else "undeclared")
+                )
+            )
+            ds_status = "unknown" if constraints_explicitly_required else "not_applicable"
+            gates.append(
+                {
+                    "id": "hard.datasheet_constraints",
+                    "status": ds_status,
+                    "required": constraints_explicitly_required,
+                    "applicabilityState": ds_app_state,
+                    "applicabilitySource": (
+                        ev_items_map["datasheet_constraints"]["source"]
+                        if "datasheet_constraints" in ev_items_map
+                        else "caller_omitted_constraints"
+                    ),
+                    "reason": (
+                        "Required datasheet constraints file missing; cannot verify datasheet rules"
+                        if constraints_explicitly_required
+                        else (
+                            ev_items_map["datasheet_constraints"].get("reason") or "Datasheet constraints waived with documented rationale"
+                            if constraints_explicitly_waived
+                            else (
+                                ev_items_map["datasheet_constraints"].get("reason") or "Datasheet constraints confirmed not applicable"
+                                if constraints_explicitly_na
+                                else "No external datasheet constraints supplied (undeclared; engineering release unverified)"
+                            )
+                        )
+                    ),
+                    "violations": [],
+                }
+            )
+        else:
+            gates.append(
+                {
+                    "id": "hard.datasheet_constraints",
+                    "status": "not_applicable",
+                    "required": False,
+                    "applicabilityState": "explicitly_not_applicable",
+                    "applicabilitySource": "constraints_file",
+                    "reason": "No additional active hard datasheet/manufacturing scalar constraints in supplied constraints file",
+                    "violations": [],
+                }
+            )
     else:
         ds_viols: List[Dict[str, Any]] = []
         ds_unknowns: List[str] = []
@@ -969,7 +1275,109 @@ def _evaluate_hard_gates(
                 }
             )
 
-    return gates, penalized_keys
+    # 8) Board-profile / declared required engineering evidence gate (Issue #30!)
+    # Only emit when board profile or caller explicitly declared required engineering evidence items!
+    ev_verified: List[Dict[str, Any]] = []
+    ev_missing: List[Dict[str, Any]] = []
+    ev_na: List[Dict[str, Any]] = []
+    ev_waived: List[Dict[str, Any]] = []
+    for eid, item in sorted(ev_items_map.items()):
+        st_ev = item["status"]
+        if st_ev in ("provided", "verified", "pass", "confirmed"):
+            ev_verified.append({**item, "applicabilityState": "verified_pass"})
+        elif st_ev in ("explicitly_not_applicable", "not_applicable", "n/a", "na"):
+            if not str(item.get("reason") or "").strip():
+                ev_missing.append(
+                    {
+                        **item,
+                        "applicabilityState": "required_missing_evidence",
+                        "reason": f"Evidence '{eid}' marked not_applicable without explicit rationale/source",
+                    }
+                )
+            else:
+                ev_na.append({**item, "applicabilityState": "explicitly_not_applicable"})
+        elif st_ev == "waived":
+            if not str(item.get("reason") or "").strip():
+                ev_missing.append(
+                    {
+                        **item,
+                        "applicabilityState": "required_missing_evidence",
+                        "reason": f"Evidence '{eid}' waived without rationale",
+                    }
+                )
+            else:
+                ev_waived.append({**item, "applicabilityState": "waived"})
+        else:
+            ev_missing.append({**item, "applicabilityState": "required_missing_evidence"})
+
+    if ev_items_map:
+        if ev_missing:
+            gates.append(
+                {
+                    "id": "hard.required_engineering_evidence",
+                    "status": "unknown",
+                    "required": True,
+                    "applicabilityState": "required_missing_evidence",
+                    "applicabilitySource": f"board_profile:{eff_profile}" if eff_profile else "declared_required_evidence",
+                    "reason": (
+                        f"Missing {len(ev_missing)} required engineering evidence item(s): "
+                        f"{[x['id'] for x in ev_missing]}"
+                    ),
+                    "violations": ev_missing,
+                }
+            )
+        elif not ev_verified and ev_na and not ev_waived:
+            gates.append(
+                {
+                    "id": "hard.required_engineering_evidence",
+                    "status": "not_applicable",
+                    "required": False,
+                    "applicabilityState": "explicitly_not_applicable",
+                    "applicabilitySource": f"board_profile:{eff_profile}" if eff_profile else "declared_required_evidence",
+                    "reason": f"All {len(ev_na)} declared evidence item(s) explicitly confirmed not applicable",
+                    "violations": [],
+                }
+            )
+        else:
+            gates.append(
+                {
+                    "id": "hard.required_engineering_evidence",
+                    "status": "pass",
+                    "required": True,
+                    "applicabilityState": "waived" if (ev_waived and not ev_verified) else "verified_pass",
+                    "applicabilitySource": f"board_profile:{eff_profile}" if eff_profile else "declared_required_evidence",
+                    "reason": (
+                        f"Required engineering evidence satisfied (verified={len(ev_verified)}, "
+                        f"waived={len(ev_waived)}, explicitly_n/a={len(ev_na)})"
+                    ),
+                    "violations": [],
+                }
+            )
+
+    # Backfill default applicabilityState / applicabilitySource on every gate that did not set them explicitly
+    for g in gates:
+        if "applicabilityState" not in g:
+            gst = g["status"]
+            if gst == "pass":
+                g["applicabilityState"] = "verified_pass"
+            elif gst == "fail":
+                g["applicabilityState"] = "verified_fail"
+            elif gst == "unknown":
+                g["applicabilityState"] = "required_missing_evidence"
+            else:
+                g["applicabilityState"] = "explicitly_not_applicable"
+        if "applicabilitySource" not in g:
+            g["applicabilitySource"] = f"stage:{stage}" if g["status"] == "not_applicable" else "builtin_gate"
+
+    evidence_summary = {
+        "boardProfile": eff_profile or None,
+        "declaredCount": len(ev_items_map),
+        "verifiedItems": ev_verified,
+        "missingItems": ev_missing,
+        "notApplicableItems": ev_na,
+        "waivedItems": ev_waived,
+    }
+    return gates, penalized_keys, evidence_summary
 
 
 def _make_metric(
@@ -987,6 +1395,10 @@ def _make_metric(
     locations: Optional[List[Dict[str, Any]]] = None,
     unverified_reason: Optional[str] = None,
     not_applicable_reason: Optional[str] = None,
+    marginal_deduction: Optional[float] = None,
+    saturated: bool = False,
+    saturation_reason: Optional[str] = None,
+    effective_sample_count: Optional[int] = None,
 ) -> Dict[str, Any]:
     if direction not in VALID_DIRECTIONS:
         raise ValueError(f"Metric '{metric_id}' invalid direction '{direction}' (expected {sorted(VALID_DIRECTIONS)})")
@@ -1004,6 +1416,10 @@ def _make_metric(
             "weight": _r4(weight),
             "earnedPoints": 0.0,
             "lostPoints": 0.0,
+            "marginalDeductionPerUnit": None,
+            "saturated": False,
+            "saturationReason": None,
+            "effectiveSampleCount": effective_sample_count,
             "status": "not_applicable",
             "verified": False,
             "notApplicableReason": not_applicable_reason,
@@ -1023,6 +1439,10 @@ def _make_metric(
             "weight": _r4(weight),
             "earnedPoints": 0.0,
             "lostPoints": _r4(weight),
+            "marginalDeductionPerUnit": None,
+            "saturated": False,
+            "saturationReason": None,
+            "effectiveSampleCount": effective_sample_count,
             "status": "unverified",
             "verified": False,
             "notApplicableReason": None,
@@ -1049,6 +1469,10 @@ def _make_metric(
         "weight": _r4(weight),
         "earnedPoints": earned,
         "lostPoints": lost,
+        "marginalDeductionPerUnit": _r4(marginal_deduction) if marginal_deduction is not None else None,
+        "saturated": bool(saturated),
+        "saturationReason": saturation_reason,
+        "effectiveSampleCount": effective_sample_count,
         "status": "verified",
         "verified": True,
         "notApplicableReason": None,
@@ -1134,32 +1558,60 @@ def _evaluate_geometry_soft_metrics(
     cat_weights: Dict[str, float],
     external_metrics: Dict[str, Any],
     hard_penalized_keys: Set[str],
-) -> Tuple[List[Dict[str, Any]], List[str]]:
+    *,
+    roles_table: Optional[Dict[str, Any]] = None,
+    decoupling_rep: Optional[Dict[str, Any]] = None,
+    weight_profile: str = "default_2layer_v1",
+    use_legacy_curve: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[str], Dict[str, Any]]:
     """
     Compute the 6-category soft metrics from normalized geometry, trace analysis,
+    shared net-role table (#25), signal chains (#26), unified return-path events
+    (#28), non-saturating smooth decay curves (#29), decoupling pairings (#32),
     constraints, and optional external audit evidence with strict single-penalty dedup.
     """
     metrics: List[Dict[str, Any]] = []
     dedup_skipped: List[str] = []
     penalized: Set[str] = set(hard_penalized_keys)
+    rule_src_lbl = str(weight_profile or "default_2layer_v1")
 
-    critical_nets: Set[str] = set()
+    # Issue #25: UNION of shared net-role critical signals + explicitly constrained nets!
+    # Adding 1 explicit net constraint NEVER drops other identified critical nets!
+    constrained_nets: Set[str] = set()
+    constrained_pair_nets: Set[str] = set()
+    inactive_nets: Set[str] = set()
     if constraints_rep:
         for c in constraints_rep.get("constraints") or []:
             app = c.get("applicability") or {}
-            if not app.get("active") or str(c.get("confirmationStatus") or "").strip().lower() == "waived":
-                continue
             t = c.get("target") or {}
             ref = t.get("ref")
             kind = str(t.get("kind") or "").strip().lower()
-            if kind == "net" and isinstance(ref, str):
-                critical_nets.add(ref.strip())
+            target_nets_c: List[str] = []
+            if kind == "net" and isinstance(ref, str) and ref.strip():
+                target_nets_c.append(ref.strip())
             elif kind == "net_pair" and isinstance(ref, list):
-                for rn in ref:
-                    if isinstance(rn, str):
-                        critical_nets.add(rn.strip())
+                target_nets_c.extend(str(rn).strip() for rn in ref if isinstance(rn, str) and rn.strip())
             elif kind in ("pad_pair", "loop") and isinstance(ref, dict) and ref.get("net"):
-                critical_nets.add(str(ref["net"]).strip())
+                target_nets_c.append(str(ref["net"]).strip())
+            if not app.get("active"):
+                inactive_nets.update(target_nets_c)
+                continue
+            if str(c.get("confirmationStatus") or "").strip().lower() == "waived":
+                continue
+            constrained_nets.update(target_nets_c)
+            if kind in ("pad_pair", "loop"):
+                constrained_pair_nets.update(target_nets_c)
+
+    role_critical_nets: Set[str] = set((roles_table or {}).get("criticalSignalNets") or [])
+    effective_critical_nets: Set[str] = (role_critical_nets - inactive_nets) | constrained_nets
+    roles_by_net = (roles_table or {}).get("nets") or {}
+
+    risk_loads: Dict[str, float] = {
+        "placementRiskLoad": 0.0,
+        "returnPathRiskLoad": 0.0,
+        "mechanicalRiskLoad": 0.0,
+        "totalRiskLoad": 0.0,
+    }
 
     # ---- Category 1: placement (default 20) ----
     w_place = float(cat_weights.get("placement", 0.0))
@@ -1168,8 +1620,9 @@ def _evaluate_geometry_soft_metrics(
             metrics.append(
                 _make_metric(
                     "placement.courtyard_and_compactness", "placement", w_place,
-                    "count", "lower_is_better", {"type": "piecewise_linear", "best": 0.0, "worst": 5.0},
-                    "default_2layer_v1", status="unverified", unverified_reason="Snapshot components missing",
+                    "count", "lower_is_better",
+                    {"type": "piecewise_linear" if use_legacy_curve else "rational_decay", "best": 0.0, "worst": 5.0 if use_legacy_curve else None, "halfScale": None if use_legacy_curve else 5.0},
+                    rule_src_lbl, status="unverified", unverified_reason="Snapshot components missing",
                 )
             )
         else:
@@ -1231,27 +1684,91 @@ def _evaluate_geometry_soft_metrics(
                                             }
                                         )
 
+            # Issue #32: Fixed static placement schema whenever board contains active ICs (`U*`/`IC*`),
+            # so `metricSchema` is 100% invariant across fault injections & candidate comparisons,
+            # while unpaired multi-supply-pin boards NEVER claim full 20/20 placement perfection!
+            has_ic_comp = any(re.match(r"^(?:U|IC)\d*[A-Z0-9_]*$", c["designator"], re.IGNORECASE) for c in comps)
+            w_court = _r4(w_place * 0.75) if has_ic_comp else w_place
+            w_dec = _r4(w_place - w_court) if has_ic_comp else 0.0
+
             if not comps_with_bb and not dec_viols:
                 metrics.append(
                     _make_metric(
-                        "placement.courtyard_and_compactness", "placement", w_place,
-                        "count", "lower_is_better", {"type": "piecewise_linear", "best": 0.0, "worst": 5.0},
-                        "default_2layer_v1", status="unverified",
+                        "placement.courtyard_and_compactness", "placement", w_court,
+                        "count", "lower_is_better",
+                        {"type": "piecewise_linear" if use_legacy_curve else "rational_decay", "best": 0.0, "halfScale": 5.0},
+                        rule_src_lbl, status="unverified",
                         unverified_reason="Components lack bodyBBoxMm geometry for courtyard overlap analysis",
                     )
                 )
             else:
-                issue_cnt = len(overlaps) + len(dec_viols)
-                ns = _piecewise_lower_is_better(float(issue_cnt), 0.0, 5.0)
+                issue_cnt = float(len(overlaps) + len(dec_viols))
+                risk_loads["placementRiskLoad"] = _r4(issue_cnt)
+                ns, curve_p, marg_p, sat_p, sat_r_p = _score_count_metric(
+                    issue_cnt, w_court, legacy_worst=5.0, half_scale=5.0, use_legacy_curve=use_legacy_curve
+                )
                 metrics.append(
                     _make_metric(
-                        "placement.courtyard_and_compactness", "placement", w_place,
-                        "count", "lower_is_better", {"type": "piecewise_linear", "best": 0.0, "worst": 5.0},
-                        "default_2layer_v1", status="verified",
-                        raw_value=float(issue_cnt), normalized_score=ns,
+                        "placement.courtyard_and_compactness", "placement", w_court,
+                        "count", "lower_is_better", curve_p, rule_src_lbl,
+                        status="verified", raw_value=issue_cnt, normalized_score=ns,
                         locations=overlaps + dec_viols,
+                        marginal_deduction=marg_p, saturated=sat_p, saturation_reason=sat_r_p,
+                        effective_sample_count=max(1, len(comps_with_bb)),
                     )
                 )
+
+            if w_dec > 0:
+                dec_req_pins = int((decoupling_rep or {}).get("requiredPowerPinCount") or 0)
+                dec_conf_cnt = int((decoupling_rep or {}).get("confirmedPairCount") or 0)
+                dec_status = str((decoupling_rep or {}).get("decouplingStatus") or "not_applicable")
+                dec_unpaired = list((decoupling_rep or {}).get("unpairedPins") or [])
+                dec_ambig = list((decoupling_rep or {}).get("ambiguousItems") or [])
+                if decoupling_rep is None or (dec_req_pins == 0 and dec_conf_cnt == 0 and not (decoupling_rep.get("conflicts"))):
+                    metrics.append(
+                        _make_metric(
+                            "placement.decoupling_pairing", "placement", w_dec,
+                            "count", "lower_is_better",
+                            {"type": "rational_decay", "best": 0.0, "halfScale": 3.0},
+                            rule_src_lbl, status="unverified",
+                            unverified_reason="No IC power supply pins identified on power rails (possible cleared nets or missing net assignments)",
+                        )
+                    )
+                elif dec_conf_cnt == 0 or len(dec_unpaired) > 0:
+                    metrics.append(
+                        _make_metric(
+                            "placement.decoupling_pairing", "placement", w_dec,
+                            "count", "lower_is_better",
+                            {"type": "rational_decay", "best": 0.0, "halfScale": 3.0},
+                            rule_src_lbl, status="unverified",
+                            unverified_reason=(
+                                f"Decoupling pairing unconfirmed ({max(0, dec_req_pins - len(dec_unpaired))}/{dec_req_pins} supply pins paired, "
+                                f"{len(dec_unpaired)} unpaired, status={dec_status}); cannot award full 20/20 placement score"
+                            ),
+                            locations=[
+                                {"detail": f"Unpaired supply pin {u['ref']} ({u['powerNet']})"}
+                                for u in dec_unpaired
+                            ]
+                            + [{"detail": a.get("reason")} for a in dec_ambig],
+                        )
+                    )
+                else:
+                    dec_issue_list = list(decoupling_rep.get("conflicts") or []) + list(decoupling_rep.get("cp4Findings") or []) + dec_ambig
+                    d_load = float(len(dec_issue_list))
+                    risk_loads["placementRiskLoad"] = _r4(risk_loads["placementRiskLoad"] + d_load)
+                    ns_d, curve_d, marg_d, sat_d, sat_rd = _score_count_metric(
+                        d_load, w_dec, legacy_worst=3.0, half_scale=3.0, use_legacy_curve=use_legacy_curve
+                    )
+                    metrics.append(
+                        _make_metric(
+                            "placement.decoupling_pairing", "placement", w_dec,
+                            "count", "lower_is_better", curve_d, rule_src_lbl,
+                            status="verified", raw_value=d_load, normalized_score=ns_d,
+                            locations=[{"detail": x.get("message") or x.get("reason") or str(x)} for x in dec_issue_list],
+                            marginal_deduction=marg_d, saturated=sat_d, saturation_reason=sat_rd,
+                            effective_sample_count=max(1, dec_req_pins),
+                        )
+                    )
 
     # ---- Category 2: critical_paths (default 25) ----
     w_crit = float(cat_weights.get("critical_paths", 0.0))
@@ -1262,7 +1779,7 @@ def _evaluate_geometry_soft_metrics(
                 _make_metric(
                     "critical_paths.routed_quality", "critical_paths", w_crit,
                     "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 2.5},
-                    "default_2layer_v1", status="not_applicable",
+                    rule_src_lbl, status="not_applicable",
                     not_applicable_reason="CP3 placement stage precedes copper routing of critical paths",
                 )
             )
@@ -1271,117 +1788,177 @@ def _evaluate_geometry_soft_metrics(
                 _make_metric(
                     "critical_paths.routed_quality", "critical_paths", w_crit,
                     "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 2.5},
-                    "default_2layer_v1", status="unverified",
+                    rule_src_lbl, status="unverified",
                     unverified_reason="Trace graph unverified due to incomplete snapshot geometry",
                 )
             )
         else:
             all_pairs = trace_rep.get("pairs") or []
-            if critical_nets:
-                crit_pairs = [p for p in all_pairs if p["net"] in critical_nets]
-            else:
-                crit_pairs = [
-                    p for p in all_pairs
-                    if not POWER_NET_RX.match(p["net"])
-                    and not GND_NET_RX.match(p["net"])
-                    and CRITICAL_SIGNAL_RX.search(p["net"])
-                ]
+            # Issue #26: Score logical signal chains as unified end-to-end paths and avoid double-scoring their member nets!
+            chains_info = (trace_rep.get("signalChains") or {}).get("chains") or []
+            chain_covered_nets: Set[str] = set()
+            pair_scores: List[float] = []
+            raw_ratios: List[float] = []
+            locs: List[Dict[str, Any]] = []
+            plane_unmeasured = 0
+            zero_straight = 0
 
-            if not crit_pairs:
-                metrics.append(
-                    _make_metric(
-                        "critical_paths.routed_quality", "critical_paths", w_crit,
-                        "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 2.5},
-                        "default_2layer_v1", status="not_applicable",
-                        not_applicable_reason="No critical signal endpoint pairs present in this design",
-                    )
-                )
-            else:
-                pair_scores: List[float] = []
-                raw_ratios: List[float] = []
-                locs: List[Dict[str, Any]] = []
-                plane_unmeasured = 0
-                zero_straight = 0
-                for pr in crit_pairs:
-                    pkey = f"pair:{pr['net']}:{pr['from']}:{pr['to']}"
-                    penalized.add(pkey)
-                    crit_nets_scored.add(pr["net"])
-                    if pr["status"] == "open_net":
+            for ch in chains_info:
+                ch_nets = set(ch.get("physicalNets") or [])
+                if not (ch_nets & effective_critical_nets):
+                    continue
+                chain_covered_nets.update(ch_nets)
+                crit_nets_scored.update(ch_nets)
+                for pth in ch.get("paths") or []:
+                    if pth.get("openChain"):
                         pair_scores.append(0.0)
                         raw_ratios.append(2.5)
                         locs.append(
                             {
-                                "net": pr["net"],
-                                "endpoints": [pr["from"], pr["to"]],
-                                "coordsMm": pr["toCoordsMm"],
-                                "detail": f"Critical path {pr['from']}->{pr['to']} on '{pr['net']}' is OPEN (unrouted)",
+                                "chainId": ch["chainId"],
+                                "physicalNets": pth.get("physicalNets", []),
+                                "endpoints": [pth["source"], pth["sink"]],
+                                "detail": f"Critical signal chain '{ch['chainId']}' ({pth['source']}->{pth['sink']}) is OPEN ({pth.get('status')})",
                             }
                         )
-                    elif pr["status"] == "plane_connected_no_exact_path":
-                        plane_unmeasured += 1
-                    elif pr["status"] == "zero_straight_distance":
-                        zero_straight += 1
-                    elif pr["status"] == "ok" and pr["detourRatio"] is not None:
-                        if pr.get("exceptions"):
-                            pair_scores.append(1.0)
-                            raw_ratios.append(1.0)
-                        else:
-                            r = float(pr["detourRatio"])
-                            raw_ratios.append(r)
-                            pair_scores.append(_piecewise_lower_is_better(r, 1.0, 2.5))
-                            if r > 1.25:
-                                locs.append(
-                                    {
-                                        "net": pr["net"],
-                                        "endpoints": [pr["from"], pr["to"]],
-                                        "layer": pr["pathLayers"][0] if pr.get("pathLayers") else None,
-                                        "coordsMm": pr["fromCoordsMm"],
-                                        "detail": (
-                                            f"Critical path {pr['from']}->{pr['to']} on '{pr['net']}' "
-                                            f"detour={pr['detourRatio']}x ({pr['shortestConnectedPathMm']} mm / {pr['straightLineMm']} mm)"
-                                        ),
-                                    }
-                                )
-                if not pair_scores:
-                    if plane_unmeasured > 0:
-                        metrics.append(
-                            _make_metric(
-                                "critical_paths.routed_quality", "critical_paths", w_crit,
-                                "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 2.5},
-                                "default_2layer_v1", status="unverified",
-                                unverified_reason=f"{plane_unmeasured} critical pair(s) connect via copper plane without deterministic single-track path",
+                    elif pth.get("detourRatio") is not None:
+                        r = float(pth["detourRatio"])
+                        raw_ratios.append(r)
+                        pair_scores.append(_piecewise_lower_is_better(r, 1.0, 2.5))
+                        if r > 1.25:
+                            locs.append(
+                                {
+                                    "chainId": ch["chainId"],
+                                    "physicalNets": pth.get("physicalNets", []),
+                                    "endpoints": [pth["source"], pth["sink"]],
+                                    "detail": (
+                                        f"Critical signal chain '{ch['chainId']}' {pth['source']}->{pth['sink']} "
+                                        f"detour={r}x (copper={pth['planarCopperMm']} mm, compSpan={pth['componentSpanMm']} mm)"
+                                    ),
+                                }
                             )
-                        )
+
+            # Mark member physical pairs of already-scored chains as penalized so general_routing won't double-score them!
+            for pr in all_pairs:
+                if pr["net"] in chain_covered_nets:
+                    penalized.add(f"pair:{pr['net']}:{pr['from']}:{pr['to']}")
+
+            # Select remaining critical physical pairs (from shared net-role table UNION active constraints!)
+            crit_pairs = []
+            for p in all_pairs:
+                pn = p["net"]
+                if pn in chain_covered_nets:
+                    continue
+                if pn in effective_critical_nets:
+                    # For power/ground rails, include ONLY when explicitly targeted as a constrained pad_pair/loop!
+                    # Honor resolved net role strictly WITHOUT regex fallthrough (fixes alias invariance!)
+                    if pn in roles_by_net:
+                        is_pwr_or_gnd = bool(roles_by_net[pn].get("isPowerOrGround"))
                     else:
-                        metrics.append(
-                            _make_metric(
-                                "critical_paths.routed_quality", "critical_paths", w_crit,
-                                "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 2.5},
-                                "default_2layer_v1", status="not_applicable",
-                                not_applicable_reason=f"All {zero_straight} critical pair(s) have zero straight-line distance (detour ratio undefined)",
+                        is_pwr_or_gnd = bool(POWER_NET_RX.match(pn) or GND_NET_RX.match(pn))
+                    if is_pwr_or_gnd and pn not in constrained_pair_nets:
+                        continue
+                    crit_pairs.append(p)
+
+            for pr in crit_pairs:
+                pkey = f"pair:{pr['net']}:{pr['from']}:{pr['to']}"
+                penalized.add(pkey)
+                crit_nets_scored.add(pr["net"])
+                if pr["status"] == "open_net":
+                    pair_scores.append(0.0)
+                    raw_ratios.append(2.5)
+                    locs.append(
+                        {
+                            "net": pr["net"],
+                            "endpoints": [pr["from"], pr["to"]],
+                            "coordsMm": pr["toCoordsMm"],
+                            "detail": f"Critical path {pr['from']}->{pr['to']} on '{pr['net']}' is OPEN (unrouted)",
+                        }
+                    )
+                elif pr["status"] == "plane_connected_no_exact_path":
+                    plane_unmeasured += 1
+                elif pr["status"] == "zero_straight_distance":
+                    zero_straight += 1
+                elif pr["status"] == "ok" and pr["detourRatio"] is not None:
+                    if pr.get("exceptions"):
+                        pair_scores.append(1.0)
+                        raw_ratios.append(1.0)
+                    else:
+                        r = float(pr["detourRatio"])
+                        raw_ratios.append(r)
+                        pair_scores.append(_piecewise_lower_is_better(r, 1.0, 2.5))
+                        if r > 1.25:
+                            locs.append(
+                                {
+                                    "net": pr["net"],
+                                    "endpoints": [pr["from"], pr["to"]],
+                                    "layer": pr["pathLayers"][0] if pr.get("pathLayers") else None,
+                                    "coordsMm": pr["fromCoordsMm"],
+                                    "detail": (
+                                        f"Critical path {pr['from']}->{pr['to']} on '{pr['net']}' "
+                                        f"detour={pr['detourRatio']}x ({pr['shortestConnectedPathMm']} mm / {pr['straightLineMm']} mm)"
+                                    ),
+                                }
                             )
-                        )
-                else:
-                    ns = sum(pair_scores) / len(pair_scores)
-                    avg_ratio = sum(raw_ratios) / len(raw_ratios)
+
+            if not pair_scores:
+                if plane_unmeasured > 0:
                     metrics.append(
                         _make_metric(
                             "critical_paths.routed_quality", "critical_paths", w_crit,
                             "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 2.5},
-                            "default_2layer_v1", status="verified",
-                            raw_value=avg_ratio, normalized_score=ns, locations=locs,
+                            rule_src_lbl, status="unverified",
+                            unverified_reason=f"{plane_unmeasured} critical pair(s) connect via copper plane without deterministic single-track path",
                         )
                     )
+                elif zero_straight > 0:
+                    metrics.append(
+                        _make_metric(
+                            "critical_paths.routed_quality", "critical_paths", w_crit,
+                            "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 2.5},
+                            rule_src_lbl, status="not_applicable",
+                            not_applicable_reason=f"All {zero_straight} critical pair(s) have zero straight-line distance (detour ratio undefined)",
+                        )
+                    )
+                else:
+                    metrics.append(
+                        _make_metric(
+                            "critical_paths.routed_quality", "critical_paths", w_crit,
+                            "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 2.5},
+                            rule_src_lbl, status="not_applicable",
+                            not_applicable_reason="No critical signal endpoint pairs present in this design",
+                        )
+                    )
+            else:
+                ns = sum(pair_scores) / len(pair_scores)
+                avg_ratio = sum(raw_ratios) / len(raw_ratios)
+                sat_c = ns <= 1e-6 and avg_ratio >= 2.5 - 1e-6
+                marg_c = 0.0 if sat_c else _r4(w_crit / (1.5 * max(1, len(pair_scores))))
+                metrics.append(
+                    _make_metric(
+                        "critical_paths.routed_quality", "critical_paths", w_crit,
+                        "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 2.5},
+                        rule_src_lbl, status="verified",
+                        raw_value=avg_ratio, normalized_score=ns, locations=locs,
+                        marginal_deduction=marg_c,
+                        saturated=sat_c,
+                        saturation_reason="All critical paths reached worst detour ceiling (>=2.5x)" if sat_c else None,
+                        effective_sample_count=len(pair_scores),
+                    )
+                )
 
     # ---- Category 3: return_path (default 20) ----
+    # Issue #28 & #29: consume unified deduplicated physical eventIds, weight by criticality & span length,
+    # normalize by effective routed signal net count, and use smooth non-saturating decay!
     w_ret = float(cat_weights.get("return_path", 0.0))
     if w_ret > 0:
         if stage == "CP3":
             metrics.append(
                 _make_metric(
                     "return_path.reference_continuity", "return_path", w_ret,
-                    "count", "lower_is_better", {"type": "piecewise_linear", "best": 0.0, "worst": 3.0},
-                    "default_2layer_v1", status="not_applicable",
+                    "risk_load", "lower_is_better",
+                    {"type": "piecewise_linear" if use_legacy_curve else "rational_decay", "best": 0.0, "halfScale": 5.0},
+                    rule_src_lbl, status="not_applicable",
                     not_applicable_reason="CP3 placement stage precedes copper pours and return-path routing",
                 )
             )
@@ -1389,48 +1966,94 @@ def _evaluate_geometry_soft_metrics(
             metrics.append(
                 _make_metric(
                     "return_path.reference_continuity", "return_path", w_ret,
-                    "count", "lower_is_better", {"type": "piecewise_linear", "best": 0.0, "worst": 3.0},
-                    "default_2layer_v1", status="unverified",
+                    "risk_load", "lower_is_better",
+                    {"type": "piecewise_linear" if use_legacy_curve else "rational_decay", "best": 0.0, "halfScale": 5.0},
+                    rule_src_lbl, status="unverified",
                     unverified_reason="Rebuilt GND filledCopper reference plane geometry missing or stale",
                 )
             )
         else:
             splits = trace_rep.get("groundSplitCrossings") or []
             locs = []
-            counted = 0
+            event_count = 0
+            weighted_risk_load = 0.0
             for sp in splits:
-                skey = f"gnd_split:{sp.get('net')}:{sp.get('trackId')}"
-                if skey in penalized:
-                    dedup_skipped.append(skey)
+                ev_id = sp.get("eventId") or f"gnd_split:{sp.get('net')}:{sp.get('trackId')}"
+                if ev_id in penalized:
+                    dedup_skipped.append(ev_id)
                     continue
-                penalized.add(skey)
-                counted += 1
+                penalized.add(ev_id)
+                ekind = str(sp.get("eventKind") or "slot_crossing")
+                base_sev_w = RETURN_EVENT_SEVERITY_WEIGHT.get(ekind, 1.0)
+                if base_sev_w <= 0.0:
+                    continue
+                event_count += 1
+                gap_mm = float(sp.get("gapLengthMm") or 1.0)
+                len_factor = min(2.5, max(0.6, 0.5 + gap_mm / 4.0))
+                crit_factor = 1.25 if (sp.get("net") in effective_critical_nets) else 1.0
+                ev_weight = base_sev_w * len_factor * crit_factor
+                weighted_risk_load += ev_weight
                 locs.append(
                     {
+                        "eventId": sp.get("eventId"),
+                        "eventKind": ekind,
                         "net": sp.get("net"),
                         "layer": sp.get("layer"),
+                        "referenceLayer": sp.get("referenceLayer"),
+                        "adjacency": sp.get("adjacency"),
+                        "dielectricDistanceMm": sp.get("dielectricDistanceMm"),
+                        "gapLengthMm": sp.get("gapLengthMm"),
+                        "riskWeight": _r4(ev_weight),
                         "coordsMm": sp.get("coordsMm"),
                         "detail": sp.get("message"),
                     }
                 )
+            def _is_gnd_resolved(nname: str) -> bool:
+                if nname in roles_by_net:
+                    return roles_by_net[nname].get("role") == "ground"
+                return bool(GND_NET_RX.match(nname))
+
             # Anti-gaming (B6.1): disconnecting a signal trace crossing a GND split MUST NOT improve return_path!
-            # Any open non-GND signal net lacks a complete return path loop and counts at least as severely as a split crossing!
             for nname, nrec in sorted((trace_rep.get("nets") or {}).items()):
-                if nrec.get("openNet") and not GND_NET_RX.match(nname):
-                    counted += 1
+                if nrec.get("openNet") and not _is_gnd_resolved(nname):
+                    event_count += 1
+                    weighted_risk_load += 3.0
                     locs.append(
                         {
+                            "eventId": f"OPEN-{nname}",
+                            "eventKind": "open_signal_net",
                             "net": nname,
+                            "riskWeight": 3.0,
                             "detail": f"Open signal net '{nname}' has broken forward/return path loop",
                         }
                     )
-            ns = _piecewise_lower_is_better(float(counted), 0.0, 3.0)
+            # Effective sample count = number of distinct non-GND routed signal nets (invariant to segment splitting!)
+            routed_sig_nets = sum(
+                1 for nname, nrec in (trace_rep.get("nets") or {}).items()
+                if not _is_gnd_resolved(nname) and (int(nrec.get("trackSegmentCount", 0)) > 0 or int(nrec.get("arcCount", 0)) > 0 or nrec.get("openNet"))
+            )
+            eff_samples = max(1, routed_sig_nets)
+            risk_loads["returnPathRiskLoad"] = _r4(weighted_risk_load)
+            if use_legacy_curve:
+                ns, curve_r, marg_r, sat_r, sat_rr = _score_count_metric(
+                    float(event_count), w_ret, legacy_worst=3.0, half_scale=5.0, use_legacy_curve=True
+                )
+                raw_ret_val = float(event_count)
+            else:
+                # Half-scale scales mildly with board net count (min 5.0) so dense 4-layer boards preserve resolution across 3..45 events!
+                half_sc = max(5.0, min(12.0, 4.0 + 0.25 * eff_samples))
+                ns, curve_r, marg_r, sat_r, sat_rr = _score_count_metric(
+                    weighted_risk_load, w_ret, legacy_worst=3.0, half_scale=half_sc, use_legacy_curve=False
+                )
+                raw_ret_val = weighted_risk_load
             metrics.append(
                 _make_metric(
                     "return_path.reference_continuity", "return_path", w_ret,
-                    "count", "lower_is_better", {"type": "piecewise_linear", "best": 0.0, "worst": 3.0},
-                    "default_2layer_v1", status="verified",
-                    raw_value=float(counted), normalized_score=ns, locations=locs,
+                    "count" if use_legacy_curve else "risk_load",
+                    "lower_is_better", curve_r, rule_src_lbl, status="verified",
+                    raw_value=raw_ret_val, normalized_score=ns, locations=locs,
+                    marginal_deduction=marg_r, saturated=sat_r, saturation_reason=sat_rr,
+                    effective_sample_count=eff_samples,
                 )
             )
 
@@ -1442,7 +2065,7 @@ def _evaluate_geometry_soft_metrics(
                 _make_metric(
                     "general_routing.detour_and_vias", "general_routing", w_gen,
                     "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 3.0},
-                    "default_2layer_v1", status="not_applicable",
+                    rule_src_lbl, status="not_applicable",
                     not_applicable_reason="CP3 placement stage precedes copper routing",
                 )
             )
@@ -1451,7 +2074,7 @@ def _evaluate_geometry_soft_metrics(
                 _make_metric(
                     "general_routing.detour_and_vias", "general_routing", w_gen,
                     "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 3.0},
-                    "default_2layer_v1", status="unverified",
+                    rule_src_lbl, status="unverified",
                     unverified_reason="Trace graph unverified due to incomplete snapshot geometry",
                 )
             )
@@ -1464,14 +2087,15 @@ def _evaluate_geometry_soft_metrics(
                 # Exclude nets already scored under critical_paths to prevent double-penalizing or free credit!
                 rem_nets = [
                     nrec for nname, nrec in sorted((trace_rep.get("nets") or {}).items())
-                    if nname not in crit_nets_scored and int(nrec.get("padCount", 0)) >= 2 and not GND_NET_RX.match(nname)
+                    if nname not in crit_nets_scored and int(nrec.get("padCount", 0)) >= 2
+                    and not (roles_by_net[nname].get("role") == "ground" if nname in roles_by_net else bool(GND_NET_RX.match(nname)))
                 ]
                 if not rem_nets:
                     metrics.append(
                         _make_metric(
                             "general_routing.detour_and_vias", "general_routing", w_gen,
                             "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 3.0},
-                            "default_2layer_v1", status="not_applicable",
+                            rule_src_lbl, status="not_applicable",
                             not_applicable_reason="All multi-pad signal routes are covered under critical_paths; no separate general routes remain",
                         )
                     )
@@ -1482,8 +2106,9 @@ def _evaluate_geometry_soft_metrics(
                         _make_metric(
                             "general_routing.detour_and_vias", "general_routing", w_gen,
                             "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 3.0},
-                            "default_2layer_v1", status="verified",
+                            rule_src_lbl, status="verified",
                             raw_value=1.0 + open_rem * 2.0, normalized_score=ns,
+                            effective_sample_count=len(rem_nets),
                         )
                     )
             else:
@@ -1538,7 +2163,7 @@ def _evaluate_geometry_soft_metrics(
                             _make_metric(
                                 "general_routing.detour_and_vias", "general_routing", w_gen,
                                 "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 3.0},
-                                "default_2layer_v1", status="unverified",
+                                rule_src_lbl, status="unverified",
                                 unverified_reason=f"{plane_unmeasured} general pair(s) connect via copper plane without deterministic single-track path",
                             )
                         )
@@ -1547,19 +2172,25 @@ def _evaluate_geometry_soft_metrics(
                             _make_metric(
                                 "general_routing.detour_and_vias", "general_routing", w_gen,
                                 "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 3.0},
-                                "default_2layer_v1", status="not_applicable",
+                                rule_src_lbl, status="not_applicable",
                                 not_applicable_reason=f"All {zero_straight} general pair(s) have zero straight-line distance",
                             )
                         )
                 else:
                     ns = sum(pair_scores) / len(pair_scores)
                     avg_r = sum(eff_ratios) / len(eff_ratios)
+                    sat_g = ns <= 1e-6 and avg_r >= 3.0 - 1e-6
+                    marg_g = 0.0 if sat_g else _r4(w_gen / (2.0 * max(1, len(pair_scores))))
                     metrics.append(
                         _make_metric(
                             "general_routing.detour_and_vias", "general_routing", w_gen,
                             "ratio", "lower_is_better", {"type": "piecewise_linear", "best": 1.0, "worst": 3.0},
-                            "default_2layer_v1", status="verified",
+                            rule_src_lbl, status="verified",
                             raw_value=avg_r, normalized_score=ns, locations=locs,
+                            marginal_deduction=marg_g,
+                            saturated=sat_g,
+                            saturation_reason="All general routes reached worst detour ceiling (>=3.0x)" if sat_g else None,
+                            effective_sample_count=len(pair_scores),
                         )
                     )
 
@@ -1575,7 +2206,7 @@ def _evaluate_geometry_soft_metrics(
                 _make_metric(
                     "mechanical_assembly.edge_and_parity", "mechanical_assembly", w_mech,
                     "count", "lower_is_better", {"type": "piecewise_linear", "best": 0.0, "worst": 5.0},
-                    "default_2layer_v1", status="unverified",
+                    rule_src_lbl, status="unverified",
                     unverified_reason="Board outline missing for edge-clearance assembly verification",
                 )
             )
@@ -1610,13 +2241,17 @@ def _evaluate_geometry_soft_metrics(
                             "detail": f"Component '{c['designator']}' is only {margin:.2f} mm from board edge (< {min_edge_clearance} mm)",
                         }
                     )
-            ns = _piecewise_lower_is_better(float(len(edge_warns)), 0.0, 5.0)
+            edge_cnt = float(len(edge_warns))
+            risk_loads["mechanicalRiskLoad"] = _r4(edge_cnt)
+            ns_m, curve_m, marg_m, sat_m, sat_rm = _score_count_metric(
+                edge_cnt, w_mech, legacy_worst=5.0, half_scale=5.0, use_legacy_curve=use_legacy_curve
+            )
             metrics.append(
                 _make_metric(
                     "mechanical_assembly.edge_and_parity", "mechanical_assembly", w_mech,
-                    "count", "lower_is_better", {"type": "piecewise_linear", "best": 0.0, "worst": 5.0},
-                    "default_2layer_v1", status="verified",
-                    raw_value=float(len(edge_warns)), normalized_score=ns, locations=edge_warns,
+                    "count", "lower_is_better", curve_m, rule_src_lbl, status="verified",
+                    raw_value=edge_cnt, normalized_score=ns_m, locations=edge_warns,
+                    marginal_deduction=marg_m, saturated=sat_m, saturation_reason=sat_rm,
                 )
             )
 
@@ -1632,12 +2267,15 @@ def _evaluate_geometry_soft_metrics(
                 _make_metric(
                     "silkscreen.legibility", "silkscreen", w_silk,
                     "count", "lower_is_better", {"type": "piecewise_linear", "best": 0.0, "worst": 5.0},
-                    "default_2layer_v1", status="unverified",
+                    rule_src_lbl, status="unverified",
                     unverified_reason="Silkscreen text/pad overlap metrics not supplied in snapshot or external metrics",
                 )
             )
 
-    return metrics, dedup_skipped
+    risk_loads["totalRiskLoad"] = _r4(
+        risk_loads["placementRiskLoad"] + risk_loads["returnPathRiskLoad"] + risk_loads["mechanicalRiskLoad"]
+    )
+    return metrics, dedup_skipped, risk_loads
 
 
 def score_pcb(
@@ -1651,10 +2289,17 @@ def score_pcb(
     rule_version: Optional[str] = None,
     design_id: Optional[str] = None,
     candidate_id: str = "candidate",
+    board_profile: Optional[str] = None,
+    required_evidence: Optional[Sequence[Dict[str, Any]]] = None,
+    declared_roles: Optional[Any] = None,
+    declared_decoupling_pairs: Optional[Sequence[Dict[str, Any]]] = None,
+    allow_shared_decoupling_caps: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """
     Score a CP3 or CP4 PCB candidate with separate hard constraints, soft metrics,
-    coverage, conservativeScore, verifiedScore, metricSchema, and publishability flag.
+    non-saturating smooth decay curves (or legacy v1 replay), shared net-role table
+    (#25), signal chains (#26), unified 4-layer return-path events (#28), geometric
+    vs engineering-release gating (#30), and multi-pin decoupling verification (#32).
     """
     st = str(stage or "CP4").strip().upper()
     if st not in VALID_STAGES:
@@ -1675,11 +2320,32 @@ def score_pcb(
         constraints_rep = validate_constraints(constraints_or_path, snapshot=snap)
         constraints_raw = {"constraints": constraints_rep["constraints"]}
 
+    roles_table = classify_pcb_nets(snap, constraints_rep=constraints_rep, declared_roles=declared_roles) if snap is not None else None
     trace_rep = None
     if snap is not None and st == "CP4":
-        trace_rep = analyze_traces(snap, constraints_data=constraints_raw)
+        trace_rep = analyze_traces(
+            snap,
+            constraints_data=constraints_raw,
+            declared_roles=(roles_table or {}).get("nets") if roles_table else declared_roles,
+        )
+    decoupling_rep = (
+        analyze_decoupling_pairing(
+            snap,
+            constraints_rep=constraints_rep,
+            declared_pairs=declared_decoupling_pairs,
+            allow_shared_caps=allow_shared_decoupling_caps,
+            declared_roles={k: v["role"] for k, v in (roles_table or {}).get("nets", {}).items()} if roles_table else None,
+            stage=st,
+        )
+        if snap is not None
+        else None
+    )
 
-    cat_weights = dict(DEFAULT_CATEGORY_WEIGHTS)
+    resolved_rule_ver = str(rule_version or (constraints_rep.get("ruleVersion") if constraints_rep else "") or DEFAULT_RULE_VERSION)
+    use_legacy_curve = resolved_rule_ver.strip().lower() in ("builtin-1.0", "legacy-1.0", "legacy_linear_v1")
+
+    base_weights = DEFAULT_4LAYER_WEIGHTS if str(weight_profile) == "default_4layer_v1" else DEFAULT_CATEGORY_WEIGHTS
+    cat_weights = dict(base_weights)
     using_custom_metrics = isinstance(ext.get("customMetrics"), list)
     if isinstance(weights, dict):
         for k, v in weights.items():
@@ -1691,6 +2357,40 @@ def score_pcb(
                 raise ValueError(f"Weight for '{sk}' must be >= 0 (got {v})")
             cat_weights[sk] = fv
 
+    # Detect 4+ layer board using default_2layer_v1 weight profile (Issue #30!)
+    st_obj = (snap or {}).get("stackup") or {}
+    copper_layers = [ly["id"] for ly in (st_obj.get("layers") or []) if ly.get("type") == "copper"]
+    extracted_ly = ((snap or {}).get("extraction") or {}).get("extractedLayers") or []
+    copper_layer_count: Optional[int] = (
+        len(copper_layers)
+        if copper_layers
+        else (
+            int(st_obj["copperLayerCount"])
+            if st_obj.get("copperLayerCount")
+            else (len(extracted_ly) if len(extracted_ly) >= 2 else None)
+        )
+    )
+    weight_profile_notice: Optional[Dict[str, Any]] = None
+    if copper_layer_count is not None and copper_layer_count >= 4 and str(weight_profile) == "default_2layer_v1":
+        weight_profile_notice = {
+            "code": "FOUR_LAYER_USING_2LAYER_WEIGHT_PROFILE",
+            "weightProfile": str(weight_profile),
+            "copperLayerCount": copper_layer_count,
+            "weightSource": "builtin:default_2layer_v1",
+            "limitations": (
+                f"Board has {copper_layer_count} copper layers but is scored with 'default_2layer_v1'; "
+                "inner-plane return-path and stackup weighting are calibrated for 2-layer boards (consider 'default_4layer_v1' consistently across all candidates)"
+            ),
+        }
+
+    evidence_summary: Dict[str, Any] = {
+        "boardProfile": board_profile or None,
+        "declaredCount": 0,
+        "verifiedItems": [],
+        "missingItems": [],
+        "notApplicableItems": [],
+        "waivedItems": [],
+    }
     if isinstance(ext.get("hardGates"), list):
         hard_gates = []
         hard_penalized: Set[str] = set()
@@ -1702,30 +2402,48 @@ def score_pcb(
                 raise ValueError(f"Invalid hard gate status '{hst}' (expected {sorted(HARD_STATUSES)})")
             if hst == "not_applicable" and not str(hg.get("reason") or "").strip():
                 raise ValueError(f"Hard gate '{hg.get('id')}' marked not_applicable without reason")
+            app_st = hg.get("applicabilityState") or (
+                "verified_pass" if hst == "pass" else ("verified_fail" if hst == "fail" else ("required_missing_evidence" if hst == "unknown" else "explicitly_not_applicable"))
+            )
             hard_gates.append(
                 {
                     "id": str(hg.get("id") or f"hard_{idx+1}"),
                     "status": hst,
                     "required": bool(hg.get("required", hst != "not_applicable")),
+                    "applicabilityState": str(app_st),
+                    "applicabilitySource": str(hg.get("applicabilitySource") or "external_metrics"),
                     "reason": str(hg.get("reason") or ""),
                     "violations": list(hg.get("violations") or []),
                 }
             )
     else:
-        hard_gates, hard_penalized = _evaluate_hard_gates(st, snap, constraints_rep, trace_rep, ext)
+        hard_gates, hard_penalized, evidence_summary = _evaluate_hard_gates(
+            st, snap, constraints_rep, trace_rep, ext,
+            board_profile=board_profile,
+            required_evidence=required_evidence,
+        )
 
+    risk_loads: Dict[str, float] = {
+        "placementRiskLoad": 0.0,
+        "returnPathRiskLoad": 0.0,
+        "mechanicalRiskLoad": 0.0,
+        "totalRiskLoad": 0.0,
+    }
     if isinstance(ext.get("customMetrics"), list):
         soft_metrics = _evaluate_synthetic_metrics(ext["customMetrics"])
         dedup_skipped: List[str] = []
-        # Reflect actual customMetrics category weights so weight tampering is ALWAYS caught!
         actual_cat_w: Dict[str, float] = {}
         for m in soft_metrics:
             if m["status"] != "not_applicable":
                 actual_cat_w[m["category"]] = _r4(actual_cat_w.get(m["category"], 0.0) + m["weight"])
         reported_weights = {k: _r4(v) for k, v in sorted(actual_cat_w.items())}
     else:
-        soft_metrics, dedup_skipped = _evaluate_geometry_soft_metrics(
-            st, snap, constraints_rep, trace_rep, cat_weights, ext, hard_penalized
+        soft_metrics, dedup_skipped, risk_loads = _evaluate_geometry_soft_metrics(
+            st, snap, constraints_rep, trace_rep, cat_weights, ext, hard_penalized,
+            roles_table=roles_table,
+            decoupling_rep=decoupling_rep,
+            weight_profile=str(weight_profile),
+            use_legacy_curve=use_legacy_curve,
         )
         reported_weights = {k: _r4(v) for k, v in sorted(cat_weights.items())}
 
@@ -1759,11 +2477,95 @@ def score_pcb(
     else:
         verdict = "ELIGIBLE"
 
+    # Issue #30: Separate geometric comparability vs engineering release eligibility + 3 side-by-side coverage ratios!
+    undeclared_gates = [g["id"] for g in hard_gates if g.get("applicabilityState") == "undeclared"]
+    missing_req_gates = [g["id"] for g in hard_gates if g.get("applicabilityState") == "required_missing_evidence"]
+    waived_gates = [g["id"] for g in hard_gates if g.get("applicabilityState") == "waived"]
+    explicit_na_gates = [g["id"] for g in hard_gates if g.get("applicabilityState") == "explicitly_not_applicable"]
+    verified_gates = [g["id"] for g in hard_gates if g.get("applicabilityState") in ("verified_pass", "verified_fail")]
+
+    # Engineering rule verification denominator = all applicable engineering gates/evidence items (excluding explicitly N/A)
+    eng_verified_items = list(verified_gates) + [f"evidence:{x['id']}" for x in evidence_summary["verifiedItems"]]
+    eng_uncovered_items = (
+        list(missing_req_gates)
+        + list(undeclared_gates)
+        + [f"evidence:{x['id']}" for x in evidence_summary["missingItems"]]
+    )
+    eng_waived_items = list(waived_gates) + [f"evidence:{x['id']}" for x in evidence_summary["waivedItems"]]
+    eng_na_items = list(explicit_na_gates) + [f"evidence:{x['id']}" for x in evidence_summary["notApplicableItems"]]
+    eng_denom_items = sorted(set(eng_verified_items) | set(eng_uncovered_items) | set(eng_waived_items))
+    # Separate genuinely verified count from waived count (never report 100% verified when all items are waived!)
+    eng_ver_only_cnt = len(set(eng_verified_items))
+    eng_waived_only_cnt = len(set(eng_waived_items) - set(eng_verified_items))
+    eng_ver_pct = _r2((eng_ver_only_cnt / len(eng_denom_items)) * 100.0) if eng_denom_items else 0.0
+
+    # Geometric completeness percentage
+    if snap is not None:
+        comp_snap = snap["completeness"]
+        tot_sec = len(CORE_GEOMETRY_SECTIONS)
+        pres_sec = len(comp_snap.get("presentSections") or [])
+        geom_pct = _r2((pres_sec / tot_sec) * 100.0) if tot_sec > 0 else 0.0
+        geom_complete = bool(comp_snap.get("complete"))
+        geom_missing_sec = list(comp_snap.get("missingSections") or [])
+        geom_missing_ly = list(comp_snap.get("missingCopperLayers") or [])
+    else:
+        geom_pct = 0.0
+        geom_complete = False
+        geom_missing_sec = []
+        geom_missing_ly = []
+
+    geometric_comparability = "comparable" if (publishable and hard_fail == 0 and hard_unknown == 0) else "incomplete_or_failed"
+    if hard_fail > 0:
+        eng_release_status = "BLOCKED_HARD_FAIL"
+        eng_release_eligible = False
+    elif hard_unknown > 0 or missing_req_gates or evidence_summary["missingItems"]:
+        eng_release_status = "BLOCKED_MISSING_REQUIRED_EVIDENCE"
+        eng_release_eligible = False
+    elif undeclared_gates:
+        eng_release_status = "GEOMETRIC_ONLY_UNVERIFIED_FOR_RELEASE"
+        eng_release_eligible = False
+    elif not publishable:
+        eng_release_status = "UNPUBLISHABLE"
+        eng_release_eligible = False
+    else:
+        eng_release_status = "RELEASE_ELIGIBLE"
+        eng_release_eligible = True
+
+    coverage_breakdown = {
+        "geometricCompleteness": {
+            "pct": geom_pct,
+            "complete": geom_complete,
+            "denominator": len(CORE_GEOMETRY_SECTIONS) if snap is not None else 0,
+            "presentSectionCount": len(snap["completeness"].get("presentSections") or []) if snap is not None else 0,
+            "missingSections": geom_missing_sec,
+            "missingCopperLayers": geom_missing_ly,
+        },
+        "scoredWeightCoverage": {
+            "pct": coverage_pct,
+            "verifiedWeight": _r4(verified_weight),
+            "applicableWeight": _r4(applicable_weight),
+            "unverifiedWeight": _r4(unverified_weight),
+            "uncoveredItems": [m["id"] for m in soft_metrics if m["status"] == "unverified"],
+        },
+        "engineeringRuleVerification": {
+            "pct": eng_ver_pct,
+            "verifiedCount": eng_ver_only_cnt,
+            "waivedCount": eng_waived_only_cnt,
+            "denominatorCount": len(eng_denom_items),
+            "denominatorItems": eng_denom_items,
+            "verifiedItems": sorted(set(eng_verified_items)),
+            "uncoveredItems": sorted(set(eng_uncovered_items)),
+            "undeclaredItems": sorted(set(undeclared_gates)),
+            "waivedItems": sorted(set(eng_waived_items)),
+            "notApplicableItems": sorted(set(eng_na_items)),
+        },
+    }
+
     resolved_design_id = str(design_id or (snap.get("designId") if snap else "") or "unknown-design")
-    resolved_rule_ver = str(rule_version or (constraints_rep.get("ruleVersion") if constraints_rep else "") or "builtin-1.0")
     evidence_set = sorted(
         [f"metric:{m['id']}" for m in soft_metrics if m["status"] == "verified"]
         + [f"hard:{g['id']}" for g in hard_gates if g["status"] in ("pass", "fail")]
+        + [f"evidence:{x['id']}" for x in evidence_summary["verifiedItems"]]
     )
     metric_schema = sorted(
         [
@@ -1782,13 +2584,29 @@ def score_pcb(
             {
                 "id": g["id"],
                 "applicable": g["status"] != "not_applicable",
+                "applicabilityState": (
+                    "applicable"
+                    if g.get("applicabilityState") in ("verified_pass", "verified_fail", "required_missing_evidence", None)
+                    else g.get("applicabilityState")
+                ),
             }
             for g in hard_gates
         ],
         key=lambda x: x["id"],
     )
+    # Anti-gaming evidenceSchema: per-item applicability (required vs explicitly_not_applicable vs waived)
+    # prevents a candidate from weakening profile-required evidence to N/A or waived to outrank an honest peer!
+    ev_schema_rows: List[Dict[str, str]] = []
+    for bucket_lbl, items_b in (
+        ("required", list(evidence_summary["verifiedItems"]) + list(evidence_summary["missingItems"])),
+        ("explicitly_not_applicable", list(evidence_summary["notApplicableItems"])),
+        ("waived", list(evidence_summary["waivedItems"])),
+    ):
+        for it_e in items_b:
+            ev_schema_rows.append({"id": str(it_e["id"]), "applicability": bucket_lbl})
+    evidence_schema = sorted(ev_schema_rows, key=lambda x: (x["id"], x["applicability"]))
     missing_verification = (
-        [{"kind": "hard_gate", "id": g["id"], "reason": g["reason"]} for g in hard_gates if g["status"] == "unknown"]
+        [{"kind": "hard_gate", "id": g["id"], "applicabilityState": g.get("applicabilityState"), "reason": g["reason"]} for g in hard_gates if g["status"] == "unknown"]
         + [{"kind": "soft_metric", "id": m["id"], "weight": m["weight"], "reason": m["unverifiedReason"]} for m in soft_metrics if m["status"] == "unverified"]
     )
     deductions = []
@@ -1801,6 +2619,9 @@ def score_pcb(
                     "lostPoints": m["lostPoints"],
                     "earnedPoints": m["earnedPoints"],
                     "weight": m["weight"],
+                    "marginalDeductionPerUnit": m.get("marginalDeductionPerUnit"),
+                    "saturated": m.get("saturated", False),
+                    "saturationReason": m.get("saturationReason"),
                     "ruleSource": m["ruleSource"],
                     "locations": m["locations"],
                 }
@@ -1814,19 +2635,28 @@ def score_pcb(
         "designId": resolved_design_id,
         "stage": st,
         "ruleVersion": resolved_rule_ver,
+        "curveVersion": "legacy_linear_v1" if use_legacy_curve else "rational_decay_v2",
+        "boardProfile": evidence_summary["boardProfile"],
         "weightProfile": str(weight_profile),
+        "weightProfileNotice": weight_profile_notice,
         "weights": reported_weights,
         "metricSchema": metric_schema,
         "hardGateSchema": hard_gate_schema,
+        "evidenceSchema": evidence_schema,
         "contentDigest": snap["contentDigest"] if snap else None,
         "verdict": verdict,
         "publishable": publishable,
         "autoSelectEligible": auto_select_eligible,
+        "geometricComparability": geometric_comparability,
+        "engineeringReleaseStatus": eng_release_status,
+        "engineeringReleaseEligible": eng_release_eligible,
         "hardSummary": {
             "passCount": hard_pass,
             "failCount": hard_fail,
             "unknownCount": hard_unknown,
             "notApplicableCount": hard_na,
+            "undeclaredCount": len(undeclared_gates),
+            "requiredMissingEvidenceCount": len(missing_req_gates),
             "allHardPassed": hard_fail == 0 and hard_unknown == 0,
         },
         "hardGates": hard_gates,
@@ -1838,12 +2668,25 @@ def score_pcb(
             "coveragePct": coverage_pct,
             "conservativeScore": conservative_score,
             "verifiedScore": verified_score,
+            **risk_loads,
         },
+        "coverageBreakdown": coverage_breakdown,
         "softMetrics": soft_metrics,
         "deductions": deductions,
         "missingVerification": missing_verification,
         "deduplicatedIssuesSkipped": dedup_skipped,
         "comparableEvidenceSet": evidence_set,
+        "referenceLayerSelections": (trace_rep or {}).get("referenceLayerSelections") or {},
+        "netRolesSummary": (
+            {
+                "criticalSignalNets": roles_table["criticalSignalNets"],
+                "unknownNets": roles_table["unknownNets"],
+                "conflictCount": roles_table["conflictCount"],
+            }
+            if roles_table
+            else None
+        ),
+        "decouplingAudit": decoupling_rep,
     }
 
 
@@ -1895,6 +2738,7 @@ def compare_pcb_candidates(candidates: Sequence[Dict[str, Any]]) -> Dict[str, An
 
     ref_schema = _schema_of(ref)
     ref_hg_schema = _hg_schema_of(ref)
+    ref_ev_schema = ref.get("evidenceSchema") or []
     for c in candidates[1:]:
         cid = c.get("candidateId", "?")
         if c.get("designId") != ref.get("designId"):
@@ -1905,6 +2749,8 @@ def compare_pcb_candidates(candidates: Sequence[Dict[str, Any]]) -> Dict[str, An
             incomp_reasons.append(f"ruleVersion mismatch: '{ref.get('ruleVersion')}' vs '{c.get('ruleVersion')}' ({cid})")
         if c.get("weightProfile") != ref.get("weightProfile"):
             incomp_reasons.append(f"weightProfile mismatch: '{ref.get('weightProfile')}' vs '{c.get('weightProfile')}' ({cid})")
+        if c.get("boardProfile") != ref.get("boardProfile"):
+            incomp_reasons.append(f"boardProfile mismatch: '{ref.get('boardProfile')}' vs '{c.get('boardProfile')}' ({cid})")
         if c.get("weights") != ref.get("weights"):
             incomp_reasons.append(f"weights mismatch between '{ref.get('candidateId')}' and '{cid}'")
         if _schema_of(c) != ref_schema:
@@ -1914,6 +2760,10 @@ def compare_pcb_candidates(candidates: Sequence[Dict[str, Any]]) -> Dict[str, An
         if _hg_schema_of(c) != ref_hg_schema:
             incomp_reasons.append(
                 f"hardGateSchema mismatch (different hard gate IDs or not_applicable applicability) between '{ref.get('candidateId')}' and '{cid}'"
+            )
+        if (c.get("evidenceSchema") or []) != ref_ev_schema:
+            incomp_reasons.append(
+                f"evidenceSchema mismatch (different required vs N/A vs waived engineering evidence applicability) between '{ref.get('candidateId')}' and '{cid}'"
             )
 
     if incomp_reasons:
@@ -1954,6 +2804,8 @@ def compare_pcb_candidates(candidates: Sequence[Dict[str, Any]]) -> Dict[str, An
         cov = float(ss["coveragePct"])
         ver_w = float(ss.get("verifiedWeight", 0.0))
         ver = float(ss["verifiedScore"]) if ss["verifiedScore"] is not None else -1.0
+        risk_load = float(ss.get("totalRiskLoad", 0.0))
+        eng_rel = int(bool(c.get("engineeringReleaseEligible", False)))
         return (
             hard_no_fail,
             -int(hs["failCount"]),
@@ -1962,9 +2814,11 @@ def compare_pcb_candidates(candidates: Sequence[Dict[str, Any]]) -> Dict[str, An
             -int(hs["unknownCount"]),
             has_full_peer_evidence,
             len(es),
+            eng_rel,
             round(ver_w, 4),
             pub,
             round(cons, 4),
+            -round(risk_load, 4),
             round(cov, 4),
             round(ver, 4),
         )

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -78,12 +79,30 @@ def _angle_diff_deg(a: float, b: float) -> float:
     return min(d, 360.0 - d)
 
 
-def _norm_layer_str(raw: Any) -> str:
+def _norm_layer_str(raw: Any, copper_layer_count: Optional[int] = None) -> str:
     s = str(raw or "").strip().lower()
-    if s in ("t", "top", "toplayer", "f.cu", "l1", "1"):
+    if not s:
+        return ""
+    if s in ("t", "top", "toplayer", "top_layer", "f.cu", "l1", "1"):
         return "top"
-    if s in ("b", "bot", "bottom", "bottomlayer", "b.cu", "l2", "2"):
+    if s in ("b", "bot", "bottom", "bottomlayer", "bottom_layer", "b.cu"):
         return "bottom"
+    n_cu = copper_layer_count if (isinstance(copper_layer_count, int) and copper_layer_count >= 1) else 2
+    if s in ("l2", "2"):
+        return "in1" if n_cu >= 3 else "bottom"
+    if s in ("in1", "inner1", "innerlayer1", "in1.cu"):
+        return "in1"
+    if s in ("in2", "inner2", "innerlayer2", "in2.cu"):
+        return "in2"
+    m_l = re.match(r"^l?(\d+)$", s)
+    if m_l:
+        idx = int(m_l.group(1))
+        if idx == 1:
+            return "top"
+        if n_cu >= 2 and idx == n_cu:
+            return "bottom"
+        if 2 <= idx < n_cu:
+            return f"in{idx - 1}"
     return s
 
 
@@ -422,8 +441,17 @@ def validate_constraints(
                         dist = math.hypot(ax - bx, ay - by)
                         if dist > tol_mm + 1e-9:
                             reasons.append(f"XY delta={dist:.3f} mm > tol {tol_mm} mm")
-                    la = _norm_layer_str(ba.get("layer"))
-                    lb = _norm_layer_str(bb.get("layer"))
+                    cu_cnt = None
+                    if isinstance(snapshot, dict):
+                        st_obj = snapshot.get("stackup") or {}
+                        st_layers = st_obj.get("layers") or []
+                        cu_layers = [ly for ly in st_layers if str(ly.get("type") or "").lower() == "copper"]
+                        if cu_layers:
+                            cu_cnt = len(cu_layers)
+                        elif isinstance(st_obj.get("copperLayerCount"), int) and int(st_obj["copperLayerCount"]) >= 1:
+                            cu_cnt = int(st_obj["copperLayerCount"])
+                    la = _norm_layer_str(ba.get("layer"), cu_cnt)
+                    lb = _norm_layer_str(bb.get("layer"), cu_cnt)
                     if la and lb and la != lb:
                         reasons.append(f"layer '{la}' vs '{lb}'")
                     ra = _finite(ba.get("rotationDeg"))
@@ -527,6 +555,8 @@ def validate_constraints(
         "schemaVersion": schema_ver,
         "ruleVersion": str(raw.get("ruleVersion") or ""),
         "boardProfile": str(raw.get("boardProfile") or ""),
+        "netRoles": raw.get("netRoles"),
+        "requiredEvidence": raw.get("requiredEvidence"),
         "activeCount": active_count,
         "notApplicableCount": na_count,
         "pendingConflictCount": len(pending_conflicts),

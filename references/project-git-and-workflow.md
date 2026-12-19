@@ -13,6 +13,14 @@ When an `.eprj3` folder is open in EasyEDA Pro, **two-way live sync** is active:
 - **Pre-Write Snapshots & Rollback**:
   - Before destructive batch edits or migrations on an existing user project, copy the project folder to `<project-root>/tmp/snapshots/<YYYYMMDD-HHMMSS>/` (or ensure a clean Git commit) so you can roll back losslessly.
   - For PCB canvas batch edits, combine snapshots with `PCB_Document.beginCommandGroup` / `rollbackCommandGroup`.
+- **Canonical Open-Path Guard & Post-Save / Reopen Persistence Audit (`#35`)**:
+  - Always pass canonical normalized project paths to `open` (never `..` traversal segments, repeated root prefixes, or symlinks escaping `EASYEDA_ALLOWED_ROOTS`). `scripts/eda-run.{sh,ps1}` rejects unsafe `open` paths before invoking the client.
+  - Never treat an API `save()` returning `true` or single-file `format validate` as proof that all PCB edits persisted to the intended project tree. Run `project-audit` after save (and after closing & reopening in a fresh read-only CLI session) to detect duplicate PCB UUIDs, empty-shell target `.epcb2` files (`<= 512 B`), nested absolute-path directory artifacts, or cross-session layer-count / stackup / component / copper drift (blocks export and surfaces recovery info without silently overwriting files):
+  ```bash
+  python3 "<skill-dir>/scripts/audit_artifacts.py" project-audit "<project-dir>" \
+    --open-path "<project-dir>/<name>.eprj3" --allowed-root "<projects-root>" \
+    --expected-state "<tmp/before_save.json>" --reopened-state "<tmp/after_reopen.json>" --text
+  ```
 - **Log Compaction & Legacy Migration**:
   - `.esch2` / `.epcb2` / `.epan2` are V3 append-only logs (deletions append tombstones such as `|||`, `||""`, or `DELETE_DOC`). Heavy iterative edits inflate logs; clone/re-save through the client to compact deleted history, then re-run `validate` and netlist comparison.
   - To migrate legacy `.eprj` / `.eprj2` / `.epro2` projects, open them via the desktop CLI and save/export as `.eprj3` rather than touching SQLite directly.

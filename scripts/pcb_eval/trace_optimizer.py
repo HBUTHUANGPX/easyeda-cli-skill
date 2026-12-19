@@ -41,6 +41,7 @@ from .trace_graph import (
     POWER_NET_RX,
     _dist,
     _merge_gnd_islands_by_layer,
+    _point_in_fill,
     _point_in_polygon,
     _point_to_segment,
     _polygon_from_region,
@@ -134,7 +135,7 @@ def _segment_safe_on_layer(
     b: Tuple[float, float],
     width_mm: float,
     min_clearance_mm: float,
-    gnd_islands: Dict[str, List[Tuple[int, List[Dict[str, float]]]]],
+    gnd_islands: Dict[str, List[Tuple[int, List[Dict[str, float]], List[List[Dict[str, float]]]]]],
     slots_polys: Sequence[List[Dict[str, float]]],
     keepout_items: Sequence[Tuple[Set[str], List[Dict[str, float]]]],
     stack_copper: Optional[Sequence[str]] = None,
@@ -204,14 +205,14 @@ def _segment_safe_on_layer(
             ref_layers,
             key=lambda rl: sum(
                 1 for pt in pts
-                if any(_point_in_polygon(pt, poly, tol=1e-4) for _, poly in gnd_islands[rl])
+                if any(_point_in_fill(pt, poly, holes, tol=1e-4) for _, poly, holes in gnd_islands[rl])
             ),
         )
         hits: List[Optional[int]] = []
         for pt in pts:
             hit_id = None
-            for iid, poly in gnd_islands[best_rl]:
-                if _point_in_polygon(pt, poly, tol=1e-4):
+            for iid, poly, holes in gnd_islands[best_rl]:
+                if _point_in_fill(pt, poly, holes, tol=1e-4):
                     hit_id = iid
                     break
             hits.append(hit_id)
@@ -304,8 +305,16 @@ def plan_trace_optimizations(
     if len(stack_copper) < 2:
         stack_copper = ["top", "bottom"]
     strat = strategy or build_routing_strategy(snap, constraints_or_path=constraints_or_path)
-    allowed_nets = set(strat.get("autorouteAllowedNets") or [])
-    locked_nets = set(strat.get("lockedNets") or [])
+    # Strictly honor routing strategy: ONLY autorouteAllowed (general_low_speed) nets may be optimized!
+    # Insufficient-evidence `unknown` nets are strictly protected in BOTH dry-run and apply (Issue #25).
+    plan_by_net = {e["net"]: e for e in (strat.get("routingPlan") or [])}
+    locked_nets: Set[str] = set()
+    allowed_nets: Set[str] = set()
+    for n, e in plan_by_net.items():
+        if e.get("autorouteAllowed"):
+            allowed_nets.add(n)
+        else:
+            locked_nets.add(n)
 
     # Collect protected coordinates: all pads (incl. test points), all T-junctions
     pad_coords_by_net: Dict[str, List[Tuple[float, float, str]]] = {}

@@ -112,14 +112,26 @@ def _is_valid_drc_dict(drc: Any) -> bool:
     return True
 
 
-def _norm_layer(raw: Any, multi_layer_l2_is_inner: bool = False) -> str:
+def _norm_layer(raw: Any, multi_layer_l2_is_inner: bool = False, copper_layer_count: int = 2) -> str:
     s = str(raw or "").strip().lower()
+    is_multi = multi_layer_l2_is_inner or copper_layer_count >= 4
     if s in ("t", "top", "toplayer", "top layer", "f.cu", "l1", "1", "顶层"):
         return "top"
     if s in ("b", "bot", "bottom", "bottomlayer", "bottom layer", "b.cu", "底层"):
         return "bottom"
-    if s in ("l2", "2"):
-        return "in1" if multi_layer_l2_is_inner else "bottom"
+    if s in ("l2", "2", "in1", "inner1", "innerlayer1", "inner layer 1", "in1.cu"):
+        return "in1" if is_multi else "bottom"
+    if is_multi:
+        if s in ("l3", "3", "in2", "inner2", "innerlayer2", "inner layer 2", "in2.cu"):
+            return "in2"
+        if s in ("l4", "4"):
+            return "bottom" if copper_layer_count <= 4 else "in3"
+        if s in ("in3", "inner3", "innerlayer3", "inner layer 3", "in3.cu"):
+            return "in3"
+        if s in ("l5", "5", "in4", "inner4", "innerlayer4", "inner layer 4", "in4.cu"):
+            return "in4"
+        if s in ("l6", "6"):
+            return "bottom" if copper_layer_count <= 6 else "in5"
     return s or "unknown"
 
 
@@ -378,8 +390,27 @@ def _canonical_digest(norm: Dict[str, Any]) -> str:
         key=lambda x: (x["layer"], x["net"], x["state"], _sort_pts_key(x["polygon"])),
     )
     filled_canon = sorted(
-        [{"net": f["net"], "layer": f["layer"], "areaMm2": f["areaMm2"], "polygon": _canonical_polygon_pts(f["polygon"])} for f in (norm["filledCopper"] or [])],
-        key=lambda x: (x["layer"], x["net"], x["areaMm2"], _sort_pts_key(x["polygon"])),
+        [
+            {
+                "net": f["net"],
+                "layer": f["layer"],
+                "areaMm2": f["areaMm2"],
+                "polygon": _canonical_polygon_pts(f["polygon"]),
+                **(
+                    {"holes": sorted((_canonical_polygon_pts(h) for h in f["holes"]), key=_sort_pts_key)}
+                    if f.get("holes")
+                    else {}
+                ),
+            }
+            for f in (norm["filledCopper"] or [])
+        ],
+        key=lambda x: (
+            x["layer"],
+            x["net"],
+            x["areaMm2"],
+            _sort_pts_key(x["polygon"]),
+            tuple(_sort_pts_key(h) for h in x.get("holes", ())),
+        ),
     )
     nets_canon = (
         {k: sorted(v) for k, v in sorted(norm["nets"].items())}
@@ -481,6 +512,7 @@ def load_pcb_snapshot(path_or_data: Any) -> Dict[str, Any]:
     stackup: Optional[Dict[str, Any]] = None
     has_vertical_thickness = False
     multi_layer_l2_is_inner = False
+    inferred_copper_count = 2
     stackup_copper_layers: List[str] = ["top", "bottom"]
 
     if is_section_missing("stackup"):
@@ -495,7 +527,8 @@ def load_pcb_snapshot(path_or_data: Any) -> Dict[str, Any]:
             raise ValueError("stackup.layers must be an array")
         declared_cnt = _req_nonneg_int(st["copperLayerCount"], "stackup.copperLayerCount") if st.get("copperLayerCount") is not None else 0
         copper_like = sum(1 for ly in raw_layers if isinstance(ly, dict) and str(ly.get("type") or "copper").lower() == "copper")
-        if max(declared_cnt, copper_like) >= 4:
+        inferred_copper_count = max(2, declared_cnt, copper_like)
+        if inferred_copper_count >= 4:
             multi_layer_l2_is_inner = True
 
         layers_norm = []
@@ -506,7 +539,7 @@ def load_pcb_snapshot(path_or_data: Any) -> Dict[str, Any]:
             if thick_mm is None and ly.get("thickness") is not None:
                 thick_mm = _req_nonneg_float(ly["thickness"], f"stackup.layers[{idx}].thickness") * scale
             ltype = str(ly.get("type") or "copper").strip().lower()
-            lid = _norm_layer(ly.get("id") or ly.get("name"), multi_layer_l2_is_inner) if ltype == "copper" else str(ly.get("id") or ly.get("name") or "").strip().lower()
+            lid = _norm_layer(ly.get("id") or ly.get("name"), multi_layer_l2_is_inner, inferred_copper_count) if ltype == "copper" else str(ly.get("id") or ly.get("name") or "").strip().lower()
             layers_norm.append(
                 {
                     "id": lid,
@@ -533,7 +566,7 @@ def load_pcb_snapshot(path_or_data: Any) -> Dict[str, Any]:
         }
 
     def nl(v: Any) -> str:
-        return _norm_layer(v, multi_layer_l2_is_inner)
+        return _norm_layer(v, multi_layer_l2_is_inner, inferred_copper_count)
 
     explicit_missing_layers = {nl(ly) for ly in explicit_missing_layers_raw if isinstance(ly, str) and ly.strip()}
     extracted_layers = (
@@ -756,20 +789,41 @@ def load_pcb_snapshot(path_or_data: Any) -> Dict[str, Any]:
                 else:
                     p_layers = [p_layer]
 
-                pads_norm.append(
-                    {
-                        "pad": pnum,
-                        "net": "" if p.get("net") is None else str(p.get("net")).strip(),
-                        "type": ptype,
-                        "layer": p_layer,
-                        "layers": p_layers,
-                        "xMm": px,
-                        "yMm": py,
-                        "widthMm": _r4(pw) if pw is not None else None,
-                        "heightMm": _r4(ph) if ph is not None else None,
-                        "drillMm": _r4(pd) if pd is not None else None,
-                    }
-                )
+                pad_rec: Dict[str, Any] = {
+                    "pad": pnum,
+                    "net": "" if p.get("net") is None else str(p.get("net")).strip(),
+                    "type": ptype,
+                    "layer": p_layer,
+                    "layers": p_layers,
+                    "xMm": px,
+                    "yMm": py,
+                    "widthMm": _r4(pw) if pw is not None else None,
+                    "heightMm": _r4(ph) if ph is not None else None,
+                    "drillMm": _r4(pd) if pd is not None else None,
+                }
+                pin_name = p.get("pinName") if p.get("pinName") is not None else p.get("name")
+                if pin_name not in (None, "") and not isinstance(pin_name, (bool, dict, list)):
+                    pad_rec["pinName"] = str(pin_name).strip()
+                pin_role = p.get("pinRole") if p.get("pinRole") is not None else p.get("role")
+                if pin_role not in (None, "") and not isinstance(pin_role, (bool, dict, list)):
+                    pad_rec["pinRole"] = str(pin_role).strip()
+                pad_shape = str(p.get("shape") or "").strip().lower()
+                if pad_shape:
+                    pad_rec["shape"] = pad_shape
+                if "rotationDeg" in p and p.get("rotationDeg") is not None:
+                    # Already normalized CCW degrees — preserve idempotently across reloads!
+                    pad_rot_val = _req_float(p["rotationDeg"], f"{des}.pads[{pidx}].rotationDeg")
+                    pad_rec["rotationDeg"] = _r4(pad_rot_val % 360.0)
+                elif p.get("rotation") is not None:
+                    pad_rot_val = _req_float(p["rotation"], f"{des}.pads[{pidx}].rotation")
+                    pad_rec["rotationDeg"] = _r4(((-pad_rot_val) if rot_conv == "cw_deg" else pad_rot_val) % 360.0)
+                if isinstance(p.get("polygon"), list) and len(p["polygon"]) >= 3:
+                    pad_rec["polygon"] = _norm_polygon(p["polygon"], scale, ox, oy, f"{des}.pads[{pidx}].polygon")
+                if p.get("thermalPad") is True:
+                    pad_rec["thermalPad"] = True
+                if p.get("processExemption") is not None:
+                    pad_rec["processExemption"] = p["processExemption"]
+                pads_norm.append(pad_rec)
 
             # Canonically sort pads so multi-pad same-number disambiguation is 100% order-invariant!
             pads_norm.sort(
@@ -783,25 +837,39 @@ def load_pcb_snapshot(path_or_data: Any) -> Dict[str, Any]:
                 )
             )
 
-            components.append(
-                {
-                    "designator": des,
-                    "footprint": str(c.get("footprint") or ""),
-                    "layer": c_layer,
-                    "xMm": x_mm,
-                    "yMm": y_mm,
-                    "rotationDeg": rot_deg,
-                    "effectiveRotationDeg": eff_rot,
-                    "mountType": str(c.get("mountType") or "smd").strip().lower(),
-                    "dnp": bool(c.get("dnp") is True or c.get("populate") is False),
-                    "locked": bool(c.get("locked") is True),
-                    "bodyBBoxMm": body_bb,
-                    "polaritySensitive": c.get("polaritySensitive"),
-                    "symmetricModulo": c.get("symmetricModulo"),
-                    "zeroAngleOffsetDeg": _r4(_req_float(c.get("zeroAngleOffsetDeg", c.get("zeroAngleOffset", 0.0)), f"{des}.zeroAngleOffsetDeg")),
-                    "pads": pads_norm,
-                }
-            )
+            comp_rec: Dict[str, Any] = {
+                "designator": des,
+                "footprint": str(c.get("footprint") or ""),
+                "layer": c_layer,
+                "xMm": x_mm,
+                "yMm": y_mm,
+                "rotationDeg": rot_deg,
+                "effectiveRotationDeg": eff_rot,
+                "mountType": str(c.get("mountType") or "smd").strip().lower(),
+                "dnp": bool(c.get("dnp") is True or c.get("populate") is False),
+                "locked": bool(c.get("locked") is True),
+                "bodyBBoxMm": body_bb,
+                "polaritySensitive": c.get("polaritySensitive"),
+                "symmetricModulo": c.get("symmetricModulo"),
+                "zeroAngleOffsetDeg": _r4(_req_float(c.get("zeroAngleOffsetDeg", c.get("zeroAngleOffset", 0.0)), f"{des}.zeroAngleOffsetDeg")),
+                "pads": pads_norm,
+            }
+            for opt_ck in (
+                "value",
+                "mpn",
+                "lcsc",
+                "material",
+                "componentRole",
+                "sensingCenterOffsetMm",
+                "sensingCenterOffsetSource",
+                "nonMagneticVerified",
+                "pulseCurrentCapable",
+                "seriesRole",
+                "bulkCap",
+            ):
+                if opt_ck in c and c[opt_ck] is not None:
+                    comp_rec[opt_ck] = c[opt_ck]
+            components.append(comp_rec)
     if pads_missing_coords > 0:
         incomplete_issues.append(
             {
@@ -949,31 +1017,46 @@ def load_pcb_snapshot(path_or_data: Any) -> Dict[str, Any]:
             drill = _opt_float(vi.get("drillMm"), f"vias[{i}].drillMm")
             if drill is None and vi.get("drill") is not None:
                 drill = _req_float(vi["drill"], f"vias[{i}].drill") * scale
-            outer = _opt_float(vi.get("outerMm"), f"vias[{i}].outerMm")
-            if outer is None and vi.get("outer") is not None:
-                outer = _req_float(vi["outer"], f"vias[{i}].outer") * scale
-            start_l = nl(vi.get("startLayer") or "top")
-            end_l = nl(vi.get("endLayer") or "bottom")
+            outer = _opt_float(vi.get("outerMm") if vi.get("outerMm") is not None else vi.get("diameterMm"), f"vias[{i}].outerMm")
+            if outer is None:
+                raw_outer = vi.get("outer") if vi.get("outer") is not None else vi.get("diameter")
+                if raw_outer is not None:
+                    outer = _req_float(raw_outer, f"vias[{i}].outer") * scale
             raw_lys = vi.get("layers")
+            default_start = stackup_copper_layers[0] if stackup_copper_layers else "top"
+            default_end = stackup_copper_layers[-1] if len(stackup_copper_layers) >= 2 else "bottom"
             if isinstance(raw_lys, list) and len(raw_lys) >= 2:
-                via_layers = [nl(l) for l in raw_lys]
-            elif {start_l, end_l} == {"top", "bottom"} and len(stackup_copper_layers) >= 2:
-                via_layers = list(stackup_copper_layers)
+                norm_lys = [nl(l) for l in raw_lys]
+                start_l = nl(vi["startLayer"]) if vi.get("startLayer") else norm_lys[0]
+                end_l = nl(vi["endLayer"]) if vi.get("endLayer") else norm_lys[-1]
+                if len(norm_lys) == 2 and {norm_lys[0], norm_lys[1]} == {default_start, default_end} and len(stackup_copper_layers) >= 2:
+                    via_layers = list(stackup_copper_layers)
+                else:
+                    via_layers = norm_lys
             else:
-                via_layers = sorted({start_l, end_l})
-            vias.append(
-                {
-                    "id": str(vi.get("id") or f"via_{i+1}"),
-                    "net": "" if vi.get("net") is None else str(vi.get("net")).strip(),
-                    "xMm": pt["xMm"],
-                    "yMm": pt["yMm"],
-                    "drillMm": _r4(drill) if drill is not None else None,
-                    "outerMm": _r4(outer) if outer is not None else None,
-                    "startLayer": start_l,
-                    "endLayer": end_l,
-                    "layers": via_layers,
-                }
-            )
+                start_l = nl(vi.get("startLayer") or default_start)
+                end_l = nl(vi.get("endLayer") or default_end)
+                if {start_l, end_l} in ({"top", "bottom"}, {default_start, default_end}) and len(stackup_copper_layers) >= 2:
+                    via_layers = list(stackup_copper_layers)
+                else:
+                    via_layers = sorted({start_l, end_l})
+            via_rec: Dict[str, Any] = {
+                "id": str(vi.get("id") or f"via_{i+1}"),
+                "net": "" if vi.get("net") is None else str(vi.get("net")).strip(),
+                "xMm": pt["xMm"],
+                "yMm": pt["yMm"],
+                "drillMm": _r4(drill) if drill is not None else None,
+                "outerMm": _r4(outer) if outer is not None else None,
+                "startLayer": start_l,
+                "endLayer": end_l,
+                "layers": via_layers,
+            }
+            vtype = str(vi.get("viaType") or vi.get("type") or "").strip().lower()
+            if vtype:
+                via_rec["viaType"] = vtype
+            if vi.get("processExemption") is not None:
+                via_rec["processExemption"] = vi["processExemption"]
+            vias.append(via_rec)
 
     # 11) pourBoundaries
     pour_boundaries: Optional[List[Dict[str, Any]]] = None
@@ -1026,20 +1109,27 @@ def load_pcb_snapshot(path_or_data: Any) -> Dict[str, Any]:
             if not isinstance(fc, dict):
                 raise ValueError(f"filledCopper[{i}] must be an object")
             poly = _norm_polygon(fc.get("polygon") or [], scale, ox, oy, f"filledCopper[{i}].polygon") if fc.get("polygon") else []
+            raw_holes = fc.get("holes")
+            norm_holes: List[List[Dict[str, float]]] = []
+            if isinstance(raw_holes, list):
+                for hi, hp in enumerate(raw_holes):
+                    if hp:
+                        norm_holes.append(_norm_polygon(hp, scale, ox, oy, f"filledCopper[{i}].holes[{hi}]"))
             area = _opt_float(fc.get("areaMm2"), f"filledCopper[{i}].areaMm2")
             if area is None:
-                area = _polygon_area_mm2(poly)
-            filled_copper.append(
-                {
-                    "id": str(fc.get("id") or f"fill_{i+1}"),
-                    "pourId": str(fc.get("pourId") or ""),
-                    "net": "" if fc.get("net") is None else str(fc.get("net")).strip(),
-                    "layer": nl(fc.get("layer")),
-                    "polygon": poly,
-                    "bboxMm": _polygon_bbox(poly),
-                    "areaMm2": _r4(area),
-                }
-            )
+                area = max(0.0, _polygon_area_mm2(poly) - sum(_polygon_area_mm2(hp) for hp in norm_holes))
+            fc_rec: Dict[str, Any] = {
+                "id": str(fc.get("id") or f"fill_{i+1}"),
+                "pourId": str(fc.get("pourId") or ""),
+                "net": "" if fc.get("net") is None else str(fc.get("net")).strip(),
+                "layer": nl(fc.get("layer")),
+                "polygon": poly,
+                "bboxMm": _polygon_bbox(poly),
+                "areaMm2": _r4(area),
+            }
+            if norm_holes:
+                fc_rec["holes"] = norm_holes
+            filled_copper.append(fc_rec)
 
     # Pagination / expectedCounts completeness verification
     actual_counts = {
@@ -1205,6 +1295,23 @@ def load_pcb_snapshot(path_or_data: Any) -> Dict[str, Any]:
         "extraction": norm_extraction,
         "completeness": completeness,
     }
+    for opt_top_k in (
+        "netRoles",
+        "seriesComponents",
+        "signalChains",
+        "differentialPairs",
+        "decouplingPairs",
+        "decouplingConfig",
+        "nonSupplyTiePins",
+        "fabricationProcess",
+        "boardProfile",
+        "requiredEvidence",
+        "fasteners",
+        "magnetometerSpecs",
+        "imuSensors",
+    ):
+        if opt_top_k in raw and raw[opt_top_k] is not None:
+            norm[opt_top_k] = raw[opt_top_k]
     norm["contentDigest"] = _canonical_digest(norm)
     return norm
 

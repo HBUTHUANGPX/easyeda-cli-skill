@@ -395,6 +395,7 @@ def build_555_benchmark_snapshot() -> Dict[str, Any]:
             {"id": "fill_gnd_bot", "pourId": "pour_gnd_bot", "net": "GND", "layer": "bottom", "polygon": gnd_poly},
         ],
         "drc": {"errorCount": 0, "shortCount": 0, "clearanceCount": 0, "unroutedCount": 0, "errors": []},
+        "nonSupplyTiePins": ["U1.4", "U2.4"],
         "extraction": {
             "missing": [],
             "missingLayers": [],

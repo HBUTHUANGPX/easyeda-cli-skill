@@ -30,6 +30,7 @@ from .mechanical_assembly import audit_mechanical_assembly
 from .power_pdn import analyze_power_pdn
 from .return_path import analyze_return_path
 from .scoring import score_pcb
+from .sensor_layout import compare_sensor_revisions
 from .snapshot import load_pcb_snapshot, validate_snapshot
 from .trace_graph import analyze_traces
 
@@ -380,15 +381,20 @@ def generate_pcb_review(
     if not asm_subchecks["3dHeights"]:
         coverage_gaps.append({"module": "assembly", "code": "MISSING_3D_HEIGHT_DATA", "reason": "3D component heights/enclosure ceiling absent; 3D interference unverified"})
     for af in asm_rep.get("findings") or []:
+        rec_text = (
+            "; ".join(af["postEditRequirements"])
+            if isinstance(af.get("postEditRequirements"), list) and af["postEditRequirements"]
+            else "Adjust clearance, connector/IMU orientation, or silkscreen label placement"
+        )
         findings.append(
             _make_finding(
                 module="assembly", code=af["code"], severity=af["severity"],
                 kind="actual_error" if af["severity"] == "error" else "heuristic_risk",
                 rule_source=f"mechanical-assembly:{assembly_profile}",
-                target=str(af.get("designator") or af.get("text") or "assembly"),
+                target=str(af.get("padRef") or af.get("designator") or af.get("text") or "assembly"),
                 layer=af.get("layer"), coords_mm=af.get("coordsMm"),
-                measured_value=af.get("measuredHeightMm") or af.get("gapMm"),
-                recommendation="Adjust clearance, connector/IMU orientation, or silkscreen label placement",
+                measured_value=af.get("minDrillToPadClearanceMm") if af.get("minDrillToPadClearanceMm") is not None else (af.get("measuredHeightMm") or af.get("gapMm")),
+                recommendation=rec_text,
                 message=str(af.get("message") or af["code"]),
             )
         )
@@ -494,6 +500,8 @@ def generate_pcb_review(
         "mechanicalLocksDigest": mechanical_locks_digest,
         "assemblyProfile": assembly_profile,
         "assemblySubchecks": asm_subchecks,
+        "sensorRevisionFingerprint": (asm_rep.get("sensorLayoutAudit") or {}).get("revisionFingerprint"),
+        "viaInPadSummary": (asm_rep.get("viaInPadAudit") or {}).get("summary"),
         "hardGateStatuses": hard_gate_statuses,
         "originMm": snap["originMm"],
         "originalUnit": snap["originalUnit"],
@@ -609,6 +617,13 @@ def compare_pcb_revisions(rev_a: Dict[str, Any], rev_b: Dict[str, Any]) -> Dict[
         if fid not in fa_map:
             added.append(fb)
 
+    sensor_rev_alerts = compare_sensor_revisions(
+        rev_a.get("sensorRevisionFingerprint"),
+        rev_b.get("sensorRevisionFingerprint"),
+    )
+    for sa in sensor_rev_alerts:
+        comp_warnings.append(sa["message"])
+
     # Dynamically size side-by-side comparison SVG so wide boards never clip or overlap!
     wa, ha = _parse_svg_dims(rev_a.get("svg") or "")
     wb, hb = _parse_svg_dims(rev_b.get("svg") or "")
@@ -642,5 +657,6 @@ def compare_pcb_revisions(rev_a: Dict[str, Any], rev_b: Dict[str, Any]) -> Dict[
         "resolved": resolved,
         "unchanged": unchanged,
         "evidenceLost": evidence_lost,
+        "sensorRevisionAlerts": sensor_rev_alerts,
         "comparisonSvg": comp_svg,
     }

@@ -52,6 +52,31 @@ try {
     $env:EASYEDA_CLI_PATH = $oldEnv
 }
 
+Write-Host '=== 4. Issue #35: PowerShell Open-Path Guard & Windows Drive-Letter Splitting ==='
+foreach ($fnName in @('Resolve-PhysicalPath', 'Test-RepeatedRootPath', 'Assert-SafeOpenProjectPath', 'Assert-SafeExecOpenArgs')) {
+    $fAst = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fnName }, $true)
+    Invoke-Expression $fAst.Extent.Text
+}
+Assert-Equal 'Repeated documents root detected' $true (Test-RepeatedRootPath 'C:\Documents\Proj\Documents\Proj\a.eprj3')
+Assert-Equal 'Clean Windows project path allowed' $false (Test-RepeatedRootPath 'C:\Projects\BoardB2\BoardB2.eprj3')
+
+$oldRoots = $env:EASYEDA_ALLOWED_ROOTS
+try {
+    $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("eda_ps_guard_" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+    $okProj = Join-Path $tmpRoot 'BoardB2.eprj3'
+    $env:EASYEDA_ALLOWED_ROOTS = $tmpRoot
+    # Single Windows drive-letter root (e.g. C:\...) must NOT split on ':'
+    Assert-SafeExecOpenArgs @('open', '--timeout', '5000', $okProj)
+    Assert-Equal 'Single Windows drive-letter allowed root passes' $true $true
+    # Non-open command with --search open must NOT trigger open guard
+    Assert-SafeExecOpenArgs @('doc', 'api', '--search', 'open', '--class-name', 'PCB')
+    Assert-Equal 'doc api --search open not falsely blocked' $true $true
+} finally {
+    $env:EASYEDA_ALLOWED_ROOTS = $oldRoots
+    if ($tmpRoot -and (Test-Path $tmpRoot)) { Remove-Item -Recurse -Force $tmpRoot -ErrorAction SilentlyContinue }
+}
+
 Write-Host "`nSummary: $pass passed, $fail failed"
 if ($fail -gt 0) { exit 1 }
 exit 0

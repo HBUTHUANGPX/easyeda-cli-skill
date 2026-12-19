@@ -22,6 +22,17 @@ import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .constraints import validate_constraints
+from .diff_pairs import analyze_differential_pairs
+from .net_roles import (
+    DIFF_CLK_NET_NAME_RX as DIFF_CLK_NET_RX,
+    ESD_NET_NAME_RX as ESD_NET_RX,
+    ESD_REF_RX,
+    HIGH_Z_NET_NAME_RX as HIGH_Z_NET_RX,
+    PROTOCOL_IMPEDANCE_NAME_RX as PROTOCOL_IMPEDANCE_RX,
+    SW_NET_NAME_RX as SW_NET_RX,
+    classify_pcb_nets,
+)
+from .signal_chains import analyze_signal_chains
 from .snapshot import load_pcb_snapshot
 from .trace_graph import (
     GND_NET_RX,
@@ -33,7 +44,7 @@ from .trace_graph import (
     analyze_traces,
 )
 
-STRATEGY_SCHEMA_VERSION = "pcb-routing-strategy/1.0"
+STRATEGY_SCHEMA_VERSION = "pcb-routing-strategy/1.1"
 
 PRIORITY_GROUPS = (
     ("input_protection", 1, True),
@@ -42,7 +53,9 @@ PRIORITY_GROUPS = (
     ("high_impedance_analog", 4, True),
     ("clock_and_differential", 5, True),
     ("power_rail", 6, True),
+    ("ground", 6, True),
     ("general_low_speed", 7, False),
+    ("unknown", 7, True),
 )
 
 TOPOLOGY_GUIDANCE = {
@@ -70,17 +83,6 @@ TOPOLOGY_GUIDANCE = {
     },
 }
 
-ESD_REF_RX = re.compile(r"^(?:TVS|ESD|D_ESD|U_ESD)\d*$", re.IGNORECASE)
-SW_NET_RX = re.compile(r"(?:^SW\d*$|SWITCH|LX\d*$|PH\d*$|BST|BOOT|BUCK_SW|BOOST_SW)", re.IGNORECASE)
-HIGH_Z_NET_RX = re.compile(r"(?:TRIG|THR|THRESH|CTRL|DIS\d*$|FB\d*$|VFB|COMP|SENSE|AIN|ADC|VREF|NTC|TIMING|RC_)", re.IGNORECASE)
-DIFF_CLK_NET_RX = re.compile(
-    r"(?:USB_D[PM]|(?:^|_)D[PM]$|CAN_[HL]|ETH_[RT]X[PN]|LVDS|MIPI|HDMI|DDR|RS485|"
-    r"(?:^|_)RF(?:$|_|\d)|(?:^|_)ANT(?:$|_|\d)|(?:^|_)DIFF(?:$|_|\d)|TUNED|SERP|MATCH|"
-    r"SWD|JTAG|CLK|CLOCK|XTAL|OSC|HSE|LSE|MCLK|SCLK)",
-    re.IGNORECASE,
-)
-PROTOCOL_IMPEDANCE_RX = re.compile(r"(?:USB_D|CAN_|ETH_|LVDS|MIPI|HDMI|DDR|(?:^|_)RF(?:$|_|\d)|(?:^|_)ANT(?:$|_|\d))", re.IGNORECASE)
-ESD_NET_RX = re.compile(r"(?:ESD|TVS|VBUS_IN|USB_IN|PROT|CLAMP)", re.IGNORECASE)
 OUTPUT_SW_NET_RX = re.compile(r"(?:^OUT\d*$|PWM|LED_CATH|LED_DRV|GATE|DRV|BASE_DRV)", re.IGNORECASE)
 
 
@@ -163,11 +165,15 @@ def build_routing_strategy(
     constraints_or_path: Any = None,
     topology: Optional[str] = None,
     manual_locked_nets: Optional[Sequence[str]] = None,
+    declared_roles: Optional[Any] = None,
+    series_components: Optional[Sequence[Any]] = None,
+    differential_pairs: Optional[Sequence[Dict[str, Any]]] = None,
     esd_stub_max_mm: float = 3.0,
 ) -> Dict[str, Any]:
     """
     Build a deterministic, topology-aware critical-net routing order, lock policy,
-    and autoroute allowlist from a PCB snapshot and traceable constraints.
+    and autoroute allowlist from a PCB snapshot, shared net-role table (#25),
+    logical signal chains (#26), differential pair trunks (#27), and constraints.
     """
     if isinstance(esd_stub_max_mm, bool) or not isinstance(esd_stub_max_mm, (int, float)) or not (esd_stub_max_mm == esd_stub_max_mm) or esd_stub_max_mm <= 0 or esd_stub_max_mm == float("inf"):
         raise ValueError(f"esd_stub_max_mm must be finite and > 0 (got {esd_stub_max_mm!r})")
@@ -179,6 +185,8 @@ def build_routing_strategy(
     constraints_rep = validate_constraints(constraints_or_path, snapshot=snap) if constraints_or_path is not None else None
     topo_key = _detect_topology(snap, topology, constraints_rep)
     topo_info = TOPOLOGY_GUIDANCE[topo_key]
+    roles_table = classify_pcb_nets(snap, constraints_rep=constraints_rep, declared_roles=declared_roles)
+    roles_by_net = roles_table["nets"]
 
     # Collect per-net pad counts, component references, and active constraint tightness
     pads_by_net: Dict[str, List[Dict[str, Any]]] = {}
@@ -242,63 +250,105 @@ def build_routing_strategy(
                 }
             )
 
+    # Analyze logical signal chains (#26) & differential pairs (#27) if traces verified
+    chains_rep = analyze_signal_chains(
+        snap,
+        series_components=series_components,
+        declared_roles={k: v["role"] for k, v in roles_by_net.items()},
+    )
+    diff_rep = analyze_differential_pairs(
+        snap,
+        differential_pairs=differential_pairs,
+        constraints_rep=constraints_rep,
+    )
+    chain_lock_nets: Set[str] = set()
+    signal_chain_locks: List[Dict[str, Any]] = []
+    for ch in chains_rep.get("chains") or []:
+        ch_nets = list(ch.get("physicalNets") or [])
+        any_locked = any(
+            (n in explicit_locks) or bool((roles_by_net.get(n) or {}).get("lockAfterManualRoute"))
+            for n in ch_nets
+        )
+        if any_locked:
+            chain_lock_nets.update(ch_nets)
+            signal_chain_locks.append(
+                {
+                    "chainId": ch["chainId"],
+                    "physicalNets": ch_nets,
+                    "seriesDesignators": ch.get("seriesDesignators", []),
+                    "locked": True,
+                }
+            )
+
     grouped_entries: List[Dict[str, Any]] = []
     for net in sorted(pads_by_net.keys()):
         pads = pads_by_net[net]
         des_set = {p["designator"] for p in pads}
+        pin_sig = tuple(sorted(f"{p['designator']}.{p.get('pad', '')}" for p in pads))
         c_list = active_constraints_by_net.get(net, [])
         c_ids = [str(c.get("id") or "") for c in c_list]
         c_sources = sorted({str((c.get("source") or {}).get("title") or "") for c in c_list if (c.get("source") or {}).get("title")})
         hard_c_cnt = sum(1 for c in c_list if str(c.get("severity") or "").lower() == "hard")
 
-        # Classify net into the 7 priority tiers
-        has_esd_part = any(ESD_REF_RX.match(d) for d in des_set)
-        is_sw = bool(SW_NET_RX.search(net))
-        is_high_z = bool(HIGH_Z_NET_RX.search(net))
-        is_diff_clk = bool(DIFF_CLK_NET_RX.search(net) or net in constrained_diff_nets or net in constrained_length_nets)
-        is_pwr = bool(POWER_NET_RX.match(net) or GND_NET_RX.match(net))
+        rinfo = roles_by_net.get(net) or {
+            "role": "unknown",
+            "priorityTier": 7,
+            "lockAfterManualRoute": True,
+            "isCriticalSignal": False,
+            "evidenceInsufficient": True,
+            "primarySource": "none",
+            "confidence": "low",
+            "sources": [],
+            "conflicts": [],
+            "needsProtocolImpedanceSpec": False,
+            "hasInactiveConstraint": False,
+        }
+        group = rinfo["role"]
+        tier = int(rinfo["priorityTier"])
+        lock_after_manual = bool(rinfo["lockAfterManualRoute"])
 
-        group = "general_low_speed"
-        tier = 7
-        lock_after_manual = False
-        reason = "General low-speed interconnect eligible for guarded autorouting"
-
-        if has_esd_part or ESD_NET_RX.search(net):
-            group, tier, lock_after_manual = "input_protection", 1, True
-            reason = "Input ESD/protection path must stay inline between connector and protected IC without long stubs"
-        elif is_sw or (topo_key in ("buck", "boost") and any(k in net.upper() for k in ("VIN_HOT", "VOUT_HOT", "CIN", "COUT", "SW", "LX"))):
+        # Buck/boost explicit topology hint upgrade ONLY when not explicitly manually declared or constrained
+        # (preserves Issue #25 alias invariance & parity with classify_pcb_nets!)
+        if (
+            topo_key in ("buck", "boost")
+            and group in ("power_rail", "unknown")
+            and rinfo.get("primarySource") not in ("manual_declaration", "constraint")
+            and any(k in net.upper() for k in ("VIN_HOT", "VOUT_HOT", "CIN", "COUT"))
+        ):
             group, tier, lock_after_manual = "power_switching_loop", 3, True
-            reason = f"High-di/dt {topo_key} switching/commutation node ({topo_info['reference']})"
-        elif net in decoupling_nets and is_pwr:
-            group, tier, lock_after_manual = "local_decoupling", 2, True
-            reason = "Power net carrying explicit local decoupling loop constraints"
-        elif is_diff_clk:
-            group, tier, lock_after_manual = "clock_and_differential", 5, True
-            reason = "Clock or differential signal requiring continuous reference plane and controlled geometry"
-            # Anti-fabrication guard: NEVER invent impedance or length-match targets if missing from constraints!
-            # Skip when an explicit inactive constraint marks this protocol net inapplicable (e.g. power-only USB-C).
-            has_inactive_spec = bool(inactive_constraints_by_net.get(net))
-            if net not in constrained_diff_nets and not has_inactive_spec and PROTOCOL_IMPEDANCE_RX.search(net):
-                missing_protocol_params.append(
-                    {
-                        "net": net,
-                        "code": "MISSING_PROTOCOL_IMPEDANCE_SPEC",
-                        "message": (
-                            f"Net '{net}' matches a high-speed/differential protocol name, but no active "
-                            "impedance/stackup constraint is declared — refusing to fabricate target Ohms or skew"
-                        ),
-                    }
-                )
-        elif is_high_z:
-            group, tier, lock_after_manual = "high_impedance_analog", 4, True
-            reason = "High-impedance analog/timing node (keep isolated from high-dV/dt switching outputs)"
-        elif is_pwr:
-            group, tier, lock_after_manual = "power_rail", 6, True
-            reason = "Shared power/ground distribution rail; hand-route trunks/pours before low-speed autorouting"
+
+        reason_map = {
+            "input_protection": "Input ESD/protection path must stay inline between connector and protected IC without long stubs",
+            "local_decoupling": "Power net carrying explicit local decoupling loop constraints",
+            "power_switching_loop": f"High-di/dt {topo_key} switching/commutation node ({topo_info['reference']})",
+            "high_impedance_analog": "High-impedance analog/timing node (keep isolated from high-dV/dt switching outputs)",
+            "clock_and_differential": "Clock or differential signal requiring continuous reference plane and controlled geometry",
+            "power_rail": "Shared power/ground distribution rail; hand-route trunks/pours before low-speed autorouting",
+            "ground": "Ground return reference rail; hand-route trunks/pours before low-speed autorouting",
+            "general_low_speed": "General low-speed interconnect eligible for guarded autorouting",
+            "unknown": "Insufficient role/topology evidence; blocked from default low-speed autorouting pending review",
+        }
+        reason = reason_map.get(group, reason_map["unknown"])
+
+        # Anti-fabrication guard for high-speed / differential protocols lacking active impedance constraints
+        if group == "clock_and_differential" and rinfo.get("needsProtocolImpedanceSpec") and net not in constrained_diff_nets:
+            missing_protocol_params.append(
+                {
+                    "net": net,
+                    "code": "MISSING_PROTOCOL_IMPEDANCE_SPEC",
+                    "message": (
+                        f"Net '{net}' matches a high-speed/differential protocol role, but no active "
+                        "impedance/stackup constraint is declared — refusing to fabricate target Ohms or skew"
+                    ),
+                }
+            )
 
         if net in explicit_locks:
             lock_after_manual = True
             reason = f"Explicitly locked by user/manual policy ({reason})"
+        elif net in chain_lock_nets and not lock_after_manual:
+            lock_after_manual = True
+            reason = f"Locked as part of protected logical signal chain ({reason})"
         elif hard_c_cnt > 0 and group == "general_low_speed":
             lock_after_manual = True
             reason = f"Protected due to {hard_c_cnt} active hard constraint(s): {c_ids}"
@@ -311,6 +361,13 @@ def build_routing_strategy(
                 "net": net,
                 "group": group,
                 "priorityTier": tier,
+                "roleSource": rinfo["primarySource"],
+                "roleConfidence": rinfo["confidence"],
+                "roleEvidence": rinfo["sources"],
+                "roleConflicts": rinfo["conflicts"],
+                "evidenceInsufficient": bool(rinfo.get("evidenceInsufficient")),
+                "isCriticalSignal": bool(rinfo.get("isCriticalSignal")),
+                "chainIds": list((chains_rep.get("physicalNetToChainIds") or {}).get(net, [])),
                 "constraintTightness": hard_c_cnt * 2 + len(c_list),
                 "channelScarcity": scarcity,
                 "padCount": len(pads),
@@ -320,12 +377,17 @@ def build_routing_strategy(
                 "constraintSources": c_sources,
                 "reason": reason,
                 "geometryDigest": _net_geometry_digest(snap, net),
+                "_pinSig": pin_sig,
             }
         )
 
-    # Sort deterministically by (priorityTier asc, constraintTightness desc, channelScarcity desc, net asc)
-    grouped_entries.sort(key=lambda e: (e["priorityTier"], -e["constraintTightness"], -e["channelScarcity"], e["net"]))
+    # Sort deterministically by (priorityTier asc, constraintTightness desc, channelScarcity desc, pinSig asc, net asc)
+    # Using topological pin signature ahead of raw net name makes routingOrder 100% alias-invariant!
+    grouped_entries.sort(
+        key=lambda e: (e["priorityTier"], -e["constraintTightness"], -e["channelScarcity"], e["_pinSig"], e["net"])
+    )
     for rank, e in enumerate(grouped_entries, start=1):
+        e.pop("_pinSig", None)
         e["routingOrder"] = rank
 
     # Topology & layout hygiene checks (555 timing isolation, ESD inline stub, diff-pair reference continuity)
@@ -440,15 +502,17 @@ def build_routing_strategy(
     if snap["completeness"]["supportsAnalysis"].get("traceAudit"):
         tr_rep = analyze_traces(snap, constraints_data={"constraints": constraints_rep["constraints"]} if constraints_rep else None)
         for sp in tr_rep.get("groundSplitCrossings") or []:
-            if sp.get("net") in constrained_diff_nets or DIFF_CLK_NET_RX.search(sp.get("net") or ""):
+            sp_net = sp.get("net") or ""
+            sp_role = (roles_by_net.get(sp_net) or {}).get("role")
+            if sp_net in constrained_diff_nets or sp_role == "clock_and_differential":
                 topology_checks.append(
                     {
                         "code": "DIFF_OR_CLK_CROSSES_GND_SPLIT",
                         "severity": "error",
-                        "net": sp["net"],
+                        "net": sp_net,
                         "layer": sp["layer"],
                         "coordsMm": sp["coordsMm"],
-                        "message": f"Clock/differential net '{sp['net']}' breaks continuous reference plane at {sp['coordsMm']}",
+                        "message": f"Clock/differential net '{sp_net}' breaks continuous reference plane at {sp['coordsMm']}",
                     }
                 )
 
@@ -461,10 +525,16 @@ def build_routing_strategy(
         "designId": snap.get("designId", ""),
         "contentDigest": snap["contentDigest"],
         "topology": topo_info,
+        "netRoles": roles_table,
+        "unknownNets": roles_table["unknownNets"],
+        "roleConflicts": roles_table["conflicts"],
         "routingPlan": grouped_entries,
         "lockedNets": locked_nets,
         "autorouteAllowedNets": autoroute_allowed,
         "lockedNetDigests": {e["net"]: e["geometryDigest"] for e in grouped_entries if e["lockAfterManualRoute"]},
+        "signalChainLocks": signal_chain_locks,
+        "signalChains": chains_rep,
+        "differentialPairs": diff_rep,
         "missingProtocolParams": missing_protocol_params,
         "skippedItems": skipped_items,
         "topologyChecks": topology_checks,

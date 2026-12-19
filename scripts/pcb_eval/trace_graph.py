@@ -381,24 +381,114 @@ def _extract_constraint_annotations(
     return pairs, lm_nets, lm_pairs, strict_pairs
 
 
+def _point_strictly_in_polygon(
+    pt: Tuple[float, float], poly: Sequence[Dict[str, float]], tol: float = 1e-4
+) -> bool:
+    """Return True iff `pt` lies strictly inside `poly` at distance > `tol` from every edge (100% symmetric on all edges)."""
+    n = len(poly)
+    if n < 3:
+        return False
+    px, py = pt
+    inside = False
+    eff_tol = max(0.0, float(tol))
+    for i in range(n):
+        ax, ay = poly[i]["xMm"], poly[i]["yMm"]
+        bx, by = poly[(i + 1) % n]["xMm"], poly[(i + 1) % n]["yMm"]
+        d_edge, _, _ = _point_to_segment(px, py, ax, ay, bx, by)
+        if d_edge <= eff_tol:
+            return False
+        if (ay > py) != (by > py):
+            x_int = ax + (py - ay) * (bx - ax) / (by - ay)
+            if px < x_int:
+                inside = not inside
+    return inside
+
+
+def _point_in_fill(
+    pt: Tuple[float, float],
+    poly: Sequence[Dict[str, float]],
+    holes: Optional[Sequence[Sequence[Dict[str, float]]]] = None,
+    tol: float = 1e-4,
+) -> bool:
+    """Return True iff `pt` lies inside `poly` (within `tol`) and NOT strictly inside any cutout hole."""
+    if not _point_in_polygon(pt, poly, tol=tol):
+        return False
+    if holes:
+        for h in holes:
+            if len(h) >= 3 and _point_strictly_in_polygon(pt, h, tol=tol):
+                return False
+    return True
+
+
+def _fills_overlap(
+    poly_a: Sequence[Dict[str, float]],
+    holes_a: Optional[Sequence[Sequence[Dict[str, float]]]],
+    poly_b: Sequence[Dict[str, float]],
+    holes_b: Optional[Sequence[Sequence[Dict[str, float]]]],
+    tol: float = 0.05,
+) -> bool:
+    """
+    Hole-aware symmetric copper fill overlap / contact test.
+    Unlike `_polygons_overlap`, an isolated polygon sitting strictly inside a cutout
+    hole of another fill returns False rather than falsely merging into the outer plane!
+    """
+    if len(poly_a) < 3 or len(poly_b) < 3:
+        return False
+    ax0, ay0, ax1, ay1 = _poly_bbox_tuple(poly_a)
+    bx0, by0, bx1, by1 = _poly_bbox_tuple(poly_b)
+    if ax1 + tol < bx0 or bx1 + tol < ax0 or ay1 + tol < by0 or by1 + tol < ay0:
+        return False
+    ha = [h for h in (holes_a or []) if len(h) >= 3]
+    hb = [h for h in (holes_b or []) if len(h) >= 3]
+    if not ha and not hb:
+        return _polygons_overlap(poly_a, poly_b, tol)
+
+    rings_a = [poly_a] + ha
+    rings_b = [poly_b] + hb
+    for ra in rings_a:
+        if any(_point_in_fill((p["xMm"], p["yMm"]), poly_b, hb, tol=tol) for p in ra):
+            return True
+    for rb in rings_b:
+        if any(_point_in_fill((p["xMm"], p["yMm"]), poly_a, ha, tol=tol) for p in rb):
+            return True
+    for ra in rings_a:
+        na = len(ra)
+        for i in range(na):
+            a1 = (ra[i]["xMm"], ra[i]["yMm"])
+            a2 = (ra[(i + 1) % na]["xMm"], ra[(i + 1) % na]["yMm"])
+            for rb in rings_b:
+                nb = len(rb)
+                for j in range(nb):
+                    b1 = (rb[j]["xMm"], rb[j]["yMm"])
+                    b2 = (rb[(j + 1) % nb]["xMm"], rb[(j + 1) % nb]["yMm"])
+                    ipt = _segment_intersection(a1, a2, b1, b2, tol)
+                    if ipt is not None:
+                        pt_i = (ipt[0], ipt[1])
+                        if _point_in_fill(pt_i, poly_a, ha, tol=tol) and _point_in_fill(pt_i, poly_b, hb, tol=tol):
+                            return True
+    return False
+
+
 def _merge_gnd_islands_by_layer(
     filled_copper: Sequence[Dict[str, Any]],
-) -> Dict[str, List[Tuple[int, List[Dict[str, float]]]]]:
+) -> Dict[str, List[Tuple[int, List[Dict[str, float]], List[List[Dict[str, float]]]]]]:
     """
-    Group same-layer GND `filledCopper` polygons into connected reference islands.
+    Group same-layer GND `filledCopper` polygons into connected reference islands,
+    preserving per-polygon cutout `holes` so plane voids are never treated as solid copper.
     Overlapping/abutting same-layer GND polygons share the SAME island_id so
     continuous overlapping pours NEVER trigger false-positive ground-split errors!
     """
-    raw_by_layer: Dict[str, List[List[Dict[str, float]]]] = {}
+    raw_by_layer: Dict[str, List[Tuple[List[Dict[str, float]], List[List[Dict[str, float]]]]]] = {}
     for fc in filled_copper:
         if GND_NET_RX.match(fc.get("net") or ""):
             poly = _polygon_from_region(fc)
             if len(poly) >= 3:
-                raw_by_layer.setdefault(fc["layer"], []).append(poly)
+                holes = [h for h in (fc.get("holes") or []) if len(h) >= 3]
+                raw_by_layer.setdefault(fc["layer"], []).append((poly, holes))
 
-    islands_by_layer: Dict[str, List[Tuple[int, List[Dict[str, float]]]]] = {}
-    for ly, polys in raw_by_layer.items():
-        n = len(polys)
+    islands_by_layer: Dict[str, List[Tuple[int, List[Dict[str, float]], List[List[Dict[str, float]]]]]] = {}
+    for ly, items in raw_by_layer.items():
+        n = len(items)
         parent = list(range(n))
 
         def find(x: int) -> int:
@@ -409,18 +499,18 @@ def _merge_gnd_islands_by_layer(
 
         for i in range(n):
             for j in range(i + 1, n):
-                if _polygons_overlap(polys[i], polys[j], tol=0.05):
+                if _fills_overlap(items[i][0], items[i][1], items[j][0], items[j][1], tol=0.05):
                     ri, rj = find(i), find(j)
                     if ri != rj:
                         parent[ri] = rj
 
         root_to_island: Dict[int, int] = {}
-        out: List[Tuple[int, List[Dict[str, float]]]] = []
-        for idx, poly in enumerate(polys):
+        out: List[Tuple[int, List[Dict[str, float]], List[List[Dict[str, float]]]]] = []
+        for idx, (poly, holes) in enumerate(items):
             r = find(idx)
             if r not in root_to_island:
                 root_to_island[r] = len(root_to_island)
-            out.append((root_to_island[r], poly))
+            out.append((root_to_island[r], poly, holes))
         islands_by_layer[ly] = out
     return islands_by_layer
 
@@ -476,202 +566,82 @@ def _check_reference_plane_splits(
                         }
                     )
 
-    # 2) Reference GND plane split crossings
+    # 2) Unified reference-plane & return-path audit (Issue #28: single source of truth shared with return_path.py!)
+    from .return_path import analyze_return_path
+
     comp = snap.get("completeness") or {}
     copper_fill_verified = bool((comp.get("supportsAnalysis") or {}).get("copperFillAudit"))
-    gnd_islands_by_layer = _merge_gnd_islands_by_layer(snap.get("filledCopper") or []) if copper_fill_verified else {}
-    has_gnd_reference = copper_fill_verified and len(gnd_islands_by_layer) > 0
-
-    if not has_gnd_reference:
+    raw_filled = snap.get("filledCopper") or []
+    valid_filled = [fc for fc in raw_filled if len(_polygon_from_region(fc)) >= 3]
+    if not copper_fill_verified or not valid_filled:
         return {
             "groundSplitAuditVerified": False,
             "slotCrossings": slot_crossings,
             "groundSplitCrossings": [],
+            "sameNetViaExits": [],
+            "referenceLayerSelections": {},
+            "returnPathEvents": [],
         }
 
-    def _island_at(pt: Tuple[float, float], ref_layer: str) -> Optional[int]:
-        for island_id, poly in gnd_islands_by_layer.get(ref_layer, []):
-            if _point_in_polygon(pt, poly, tol=1e-4):
-                return island_id
-        return None
+    rp_rep = analyze_return_path(snap, allow_unanchored_gnd_when_no_gnd_pads=True)
+    if not rp_rep.get("verified"):
+        return {
+            "groundSplitAuditVerified": False,
+            "slotCrossings": slot_crossings,
+            "groundSplitCrossings": [],
+            "sameNetViaExits": [],
+            "referenceLayerSelections": {},
+            "returnPathEvents": [],
+        }
 
-    def _best_ref_layer(sig_layer: str, sample_pts: Sequence[Tuple[float, float]]) -> Optional[str]:
-        ref_layers = [rl for rl in sorted(gnd_islands_by_layer.keys()) if rl != sig_layer]
-        if not ref_layers:
-            return None
-        if len(ref_layers) == 1:
-            return ref_layers[0]
-        # Prefer the reference plane covering the most samples along this primitive (deterministic tie-break)
-        best_rl = ref_layers[0]
-        best_cov = -1
-        for rl in ref_layers:
-            cov = sum(1 for pt in sample_pts if _island_at(pt, rl) is not None)
-            if cov > best_cov:
-                best_cov = cov
-                best_rl = rl
-        return best_rl
+    # Check if there is at least one usable GND reference layer (if no GND copper exists at all, unverified)
+    ref_sels = rp_rep.get("referenceLayerSelections") or {}
+    has_any_gnd_ref = any(v.get("referenceLayer") is not None for v in ref_sels.values())
+    if not has_any_gnd_ref:
+        return {
+            "groundSplitAuditVerified": False,
+            "slotCrossings": slot_crossings,
+            "groundSplitCrossings": [],
+            "sameNetViaExits": [],
+            "referenceLayerSelections": ref_sels,
+            "returnPathEvents": [],
+        }
 
-    for net in sorted(set(net_tracks.keys()) | set(net_arcs.keys())):
-        if GND_NET_RX.match(net):
-            continue
-
-        # Collect primitives grouped by signal layer for both intra-primitive AND chain-level split checks
-        prims_by_layer: Dict[str, List[Dict[str, Any]]] = {}
-        for t in net_tracks.get(net, []):
-            a, b = (t["x1Mm"], t["y1Mm"]), (t["x2Mm"], t["y2Mm"])
-            seg_len = _dist(a, b)
-            if seg_len <= 1e-4:
-                continue
-            n_s = max(11, int(math.ceil(seg_len / 0.15)) + 1)
-            pts = [(a[0] + (k / (n_s - 1)) * (b[0] - a[0]), a[1] + (k / (n_s - 1)) * (b[1] - a[1])) for k in range(n_s)]
-            prims_by_layer.setdefault(t["layer"], []).append({"id": t["id"], "pts": pts, "start": a, "end": b})
-        for ar in net_arcs.get(net, []):
-            pts = _sample_arc_points(ar, step_mm=0.15)
-            if len(pts) >= 2:
-                prims_by_layer.setdefault(ar["layer"], []).append({"id": ar["id"], "pts": pts, "start": pts[0], "end": pts[-1]})
-
-        for ly, plist in sorted(prims_by_layer.items()):
-            flagged_ids: Set[str] = set()
-            prim_meta: List[Dict[str, Any]] = []
-
-            for pr in plist:
-                pts = pr["pts"]
-                ref_ly = _best_ref_layer(ly, pts)
-                if not ref_ly:
-                    continue
-                hits = [_island_at(pt, ref_ly) for pt in pts]
-                distinct = {h for h in hits if h is not None}
-                uncov = [idx for idx, h in enumerate(hits) if h is None]
-                crossed = False
-                gap_pt = pts[len(pts) // 2]
-
-                if uncov and distinct:
-                    first_cov = next(idx for idx, h in enumerate(hits) if h is not None)
-                    last_cov = len(hits) - 1 - next(idx for idx, h in enumerate(reversed(hits)) if h is not None)
-                    interior_gaps = [idx for idx in uncov if first_cov < idx < last_cov]
-                    if interior_gaps:
-                        crossed = True
-                        gap_pt = pts[interior_gaps[len(interior_gaps) // 2]]
-                if not crossed and len(distinct) >= 2:
-                    for idx in range(len(hits) - 1):
-                        if hits[idx] is not None and hits[idx + 1] is not None and hits[idx] != hits[idx + 1]:
-                            crossed = True
-                            gap_pt = pts[idx]
-                            break
-
-                if crossed:
-                    flagged_ids.add(pr["id"])
-                    ground_split_crossings.append(
-                        {
-                            "code": "GROUND_SPLIT_CROSSING",
-                            "net": net,
-                            "layer": ly,
-                            "referenceLayer": ref_ly,
-                            "trackId": pr["id"],
-                            "coordsMm": {"xMm": _r4(gap_pt[0]), "yMm": _r4(gap_pt[1])},
-                            "message": (
-                                f"Signal primitive {pr['id']} on net '{net}' ({ly}) crosses a reference GND "
-                                f"plane split on '{ref_ly}' near ({gap_pt[0]:.2f}, {gap_pt[1]:.2f}) mm"
-                            ),
-                        }
-                    )
-                prim_meta.append(
-                    {
-                        "id": pr["id"],
-                        "start": pr["start"],
-                        "end": pr["end"],
-                        "refLayer": ref_ly,
-                        "islands": distinct,
-                        "hasUncovered": bool(uncov),
-                        "startIsland": hits[0],
-                        "endIsland": hits[-1],
-                    }
-                )
-
-            # Chain-level split detection: catches a signal split into 2+ segments whose joint sits inside the GND gap!
-            if len(prim_meta) >= 2:
-                m = len(prim_meta)
-                adj_c: Dict[int, List[Tuple[int, Tuple[float, float]]]] = {i: [] for i in range(m)}
-                for i in range(m):
-                    for j in range(i + 1, m):
-                        if prim_meta[i]["refLayer"] != prim_meta[j]["refLayer"]:
-                            continue
-                        for pa in (prim_meta[i]["start"], prim_meta[i]["end"]):
-                            for pb in (prim_meta[j]["start"], prim_meta[j]["end"]):
-                                if _dist(pa, pb) <= 0.05:
-                                    adj_c[i].append((j, pa))
-                                    adj_c[j].append((i, pb))
-                                    break
-                            else:
-                                continue
-                            break
-
-                visited: Set[int] = set()
-                for i in range(m):
-                    if i in visited:
-                        continue
-                    stack = [i]
-                    visited.add(i)
-                    chain_idxs: List[int] = []
-                    void_joints: List[Tuple[str, Tuple[float, float]]] = []
-                    while stack:
-                        cur = stack.pop()
-                        chain_idxs.append(cur)
-                        for nxt, jpt in adj_c[cur]:
-                            if _island_at(jpt, prim_meta[cur]["refLayer"]) is None:
-                                void_joints.append((prim_meta[cur]["id"], jpt))
-                            if nxt not in visited:
-                                visited.add(nxt)
-                                stack.append(nxt)
-                    if len(chain_idxs) < 2:
-                        continue
-                    if any(prim_meta[ci]["id"] in flagged_ids for ci in chain_idxs):
-                        continue
-                    chain_islands: Set[int] = set()
-                    covered_idxs: List[int] = []
-                    for ci in chain_idxs:
-                        chain_islands |= prim_meta[ci]["islands"]
-                        if prim_meta[ci]["islands"]:
-                            covered_idxs.append(ci)
-                    # Check whether removing void joints splits the covered primitives into >=2 sub-components!
-                    # This catches vertex-in-gap split crossings while NEVER false-flagging an exterior tail off a solid GND pour!
-                    covered_split_by_void = False
-                    if len(covered_idxs) >= 2 and void_joints:
-                        cov_set = set(covered_idxs)
-                        cov_vis: Set[int] = {covered_idxs[0]}
-                        c_stack = [covered_idxs[0]]
-                        while c_stack:
-                            cur_c = c_stack.pop()
-                            ref_l_cur = prim_meta[cur_c]["refLayer"]
-                            for nxt_c, jpt in adj_c[cur_c]:
-                                if nxt_c in cov_set and nxt_c not in cov_vis and _island_at(jpt, ref_l_cur) is not None:
-                                    cov_vis.add(nxt_c)
-                                    c_stack.append(nxt_c)
-                        if len(cov_vis) < len(cov_set):
-                            covered_split_by_void = True
-
-                    if len(chain_islands) >= 2 or covered_split_by_void:
-                        rep_id, gap_pt = void_joints[0] if void_joints else (prim_meta[chain_idxs[0]]["id"], prim_meta[chain_idxs[0]]["end"])
-                        ref_ly = prim_meta[chain_idxs[0]]["refLayer"]
-                        ground_split_crossings.append(
-                            {
-                                "code": "GROUND_SPLIT_CROSSING",
-                                "net": net,
-                                "layer": ly,
-                                "referenceLayer": ref_ly,
-                                "trackId": rep_id,
-                                "coordsMm": {"xMm": _r4(gap_pt[0]), "yMm": _r4(gap_pt[1])},
-                                "message": (
-                                    f"Connected signal chain ({rep_id}) on net '{net}' ({ly}) crosses a reference GND "
-                                    f"plane split on '{ref_ly}' near ({gap_pt[0]:.2f}, {gap_pt[1]:.2f}) mm"
-                                ),
-                            }
-                        )
+    for ev in rp_rep.get("referenceInterruptions") or []:
+        # Preserve backward-compatible `code` and `trackId` fields while forwarding unified `eventId` & `eventKind`!
+        ground_split_crossings.append(
+            {
+                "eventId": ev["eventId"],
+                "eventKind": ev["eventKind"],
+                "code": ev["code"],
+                "severity": ev["severity"],
+                "net": ev["net"],
+                "layer": ev["layer"],
+                "referenceLayer": ev["referenceLayer"],
+                "adjacency": ev["adjacency"],
+                "confirmedAdjacentReference": ev["confirmedAdjacentReference"],
+                "dielectricDistanceMm": ev["dielectricDistanceMm"],
+                "selectionBasis": ev["selectionBasis"],
+                "trackId": ev["primitiveId"],
+                "primitiveIds": ev["primitiveIds"],
+                "coordsMm": ev["coordsMm"],
+                "startMm": ev["startMm"],
+                "endMm": ev["endMm"],
+                "gapLengthMm": ev["gapLengthMm"],
+                "antipadViaIds": ev.get("antipadViaIds", []),
+                "antipadViaNets": ev.get("antipadViaNets", []),
+                "riskReason": ev.get("riskReason", ""),
+                "message": ev["message"],
+            }
+        )
 
     return {
         "groundSplitAuditVerified": True,
         "slotCrossings": slot_crossings,
         "groundSplitCrossings": ground_split_crossings,
+        "sameNetViaExits": rp_rep.get("sameNetViaExits") or [],
+        "referenceLayerSelections": ref_sels,
+        "returnPathEvents": rp_rep.get("returnPathEvents") or [],
     }
 
 
@@ -1125,9 +1095,9 @@ def _check_plane_connectivity(
     g: _LayerNetGraph,
     pad_node_map: Dict[str, List[int]],
 ) -> Dict[str, int]:
-    """Union-find over explicit copper graph + filledCopper polygons (symmetric overlap!)."""
+    """Union-find over explicit copper graph + hole-aware filledCopper polygons (symmetric overlap!)."""
     net_fills = [
-        (fc["layer"], _polygon_from_region(fc))
+        (fc["layer"], _polygon_from_region(fc), [h for h in (fc.get("holes") or []) if len(h) >= 3])
         for fc in filled_copper
         if fc.get("net") == net and len(_polygon_from_region(fc)) >= 3
     ]
@@ -1156,19 +1126,19 @@ def _check_plane_connectivity(
         ck = f"c:{comp_map[nid]}"
         parent.setdefault(ck, ck)
         pt = (nd["xMm"], nd["yMm"])
-        for fidx, (fly, poly) in enumerate(net_fills):
-            if fly == nd["layer"] and _point_in_polygon(pt, poly, tol=0.05):
+        for fidx, (fly, poly, holes) in enumerate(net_fills):
+            if fly == nd["layer"] and _point_in_fill(pt, poly, holes, tol=0.05):
                 fk = f"f:{fidx}"
                 parent.setdefault(fk, fk)
                 union(ck, fk)
 
     for i in range(len(net_fills)):
-        li, pi = net_fills[i]
+        li, pi, hi = net_fills[i]
         for j in range(i + 1, len(net_fills)):
-            lj, pj = net_fills[j]
+            lj, pj, hj = net_fills[j]
             if li != lj:
                 continue
-            if _polygons_overlap(pi, pj, tol=0.05):
+            if _fills_overlap(pi, hi, pj, hj, tol=0.05):
                 fk_i, fk_j = f"f:{i}", f"f:{j}"
                 parent.setdefault(fk_i, fk_i)
                 parent.setdefault(fk_j, fk_j)
@@ -1194,6 +1164,7 @@ def analyze_traces(
     constraints_data: Optional[Dict[str, Any]] = None,
     detour_threshold: float = DEFAULT_DETOUR_WARN_RATIO,
     tol_mm: float = DEFAULT_CONNECT_TOL_MM,
+    declared_roles: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Analyze per-net copper connectivity, planar length, detour ratio, vias, bends,
@@ -1275,6 +1246,15 @@ def analyze_traces(
     obstacle_polys = slots_polys + keepout_polys
 
     c_pairs, lm_nets, lm_pairs, strict_pairs = _extract_constraint_annotations(constraints_data)
+
+    # Resolve shared net-role table (#25) so power/GND & signal-chain checks honor declared aliases!
+    from .net_roles import classify_pcb_nets
+    roles_table = classify_pcb_nets(
+        snap,
+        constraints_rep=constraints_data if isinstance(constraints_data, dict) else None,
+        declared_roles=declared_roles,
+    )
+    roles_by_net = roles_table.get("nets") or {}
 
     all_net_names = sorted(set(pads_by_net.keys()) | set(tracks_by_net.keys()) | set(arcs_by_net.keys()) | set(vias_by_net.keys()))
     if nets_filter:
@@ -1437,7 +1417,13 @@ def analyze_traces(
             | {ly for vi in vias for ly in vi.get("layers", [])}
             | {fc["layer"] for fc in filled_copper if fc.get("net") == net}
         )
-        is_power_or_gnd = bool(POWER_NET_RX.match(net) or GND_NET_RX.match(net))
+        r_ent = roles_by_net.get(net)
+        if r_ent is not None:
+            is_power_or_gnd = bool(r_ent.get("isPowerOrGround"))
+            is_gnd_role = r_ent.get("role") == "ground"
+        else:
+            is_power_or_gnd = bool(POWER_NET_RX.match(net) or GND_NET_RX.match(net))
+            is_gnd_role = bool(GND_NET_RX.match(net))
 
         nets_out[net] = {
             "net": net,
@@ -1494,7 +1480,7 @@ def analyze_traces(
 
         if len(pads) == 2:
             _add_pair(pads[0], pads[1], pads[0]["uid"], pads[1]["uid"])
-        elif 3 <= len(pads) <= 6 and not GND_NET_RX.match(net) and not explicit_pairs_by_net.get(net):
+        elif 3 <= len(pads) <= 6 and not is_gnd_role and not explicit_pairs_by_net.get(net):
             anchor = pads[0]
             for other in pads[1:]:
                 _add_pair(anchor, other, anchor["uid"], other["uid"])
@@ -1638,6 +1624,28 @@ def analyze_traces(
                 }
             )
 
+    # Logical signal chains (#26) and differential pairs (#27) reusing unified reference layer lookup (#28)!
+    from .diff_pairs import analyze_differential_pairs
+    from .signal_chains import analyze_signal_chains
+
+    ref_sels_map = plane_check.get("referenceLayerSelections") or {}
+
+    def _ref_lookup(sig_ly: str, _net: str) -> Optional[Dict[str, Any]]:
+        return ref_sels_map.get(sig_ly)
+
+    chains_rep = analyze_signal_chains(
+        snap,
+        declared_roles=roles_by_net,
+        tol_mm=tol_mm,
+        reference_layer_lookup=_ref_lookup if ref_sels_map else None,
+    )
+    diff_rep = analyze_differential_pairs(
+        snap,
+        constraints_rep=constraints_data if isinstance(constraints_data, dict) else None,
+        tol_mm=tol_mm,
+        reference_layer_lookup=_ref_lookup if ref_sels_map else None,
+    )
+
     summary = {
         "analyzedNetCount": len(nets_out),
         "analyzedPairCount": len(pairs_out),
@@ -1647,9 +1655,12 @@ def analyze_traces(
         "crossLayerNoViaCount": sum(len(v["crossLayerCrossingsWithoutVia"]) for v in nets_out.values()),
         "slotCrossingCount": len(plane_check["slotCrossings"]),
         "groundSplitCrossingCount": len(plane_check["groundSplitCrossings"]),
+        "sameNetViaExitCount": len(plane_check.get("sameNetViaExits") or []),
         "clearedNetAnomalyCount": len(cleared_net_anomalies),
         "groundSplitAuditVerified": plane_check["groundSplitAuditVerified"],
         "verticalViaLengthVerified": vertical_supported,
+        "signalChainCount": chains_rep.get("chainCount", 0),
+        "differentialPairCount": diff_rep.get("pairCount", 0),
     }
 
     ok = open_net_count == 0 and len(plane_check["slotCrossings"]) == 0 and len(cleared_net_anomalies) == 0
@@ -1659,10 +1670,14 @@ def analyze_traces(
         "contentDigest": snap["contentDigest"],
         "detourThreshold": detour_threshold,
         "tolMm": tol_mm,
+        "referenceLayerSelections": ref_sels_map,
         "summary": summary,
         "nets": nets_out,
         "pairs": pairs_out,
+        "signalChains": chains_rep,
+        "differentialPairs": diff_rep,
         "slotCrossings": plane_check["slotCrossings"],
         "groundSplitCrossings": plane_check["groundSplitCrossings"],
+        "sameNetViaExits": plane_check.get("sameNetViaExits") or [],
         "anomalies": anomalies,
     }

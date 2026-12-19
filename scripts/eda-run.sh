@@ -38,7 +38,8 @@ Subcommands:
       --destroy. Never touches origin=="user" sessions.
 
 Environment:
-  EASYEDA_CLI_PATH   Explicit executable override.
+  EASYEDA_CLI_PATH       Explicit executable override.
+  EASYEDA_ALLOWED_ROOTS  Colon-separated allowed root directories for `open` path guard (#35).
 EOF
 }
 
@@ -190,6 +191,238 @@ PY
   return 0
 }
 
+resolve_physical_path() { # raw_path -> prints physical realpath (resolving existing ancestors + file/dangling symlinks)
+  local p="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$p" <<'PY'
+import os, sys
+print(os.path.realpath(sys.argv[1]))
+PY
+    return 0
+  fi
+  local cur="$p" tail="" base="" link_target="" d="" b="" hops=0
+  case "$cur" in
+    /*) ;;
+    *) cur="$(pwd -P)/$cur" ;;
+  esac
+  while [ "$hops" -lt 40 ]; do
+    while [ "$cur" != "/" ] && [ "${cur%/}" != "$cur" ]; do
+      cur="${cur%/}"
+    done
+    while [ ! -e "$cur" ] && [ ! -L "$cur" ] && [ "$cur" != "/" ] && [ "$cur" != "." ]; do
+      base=$(basename "$cur")
+      if [ -n "$tail" ]; then tail="$base/$tail"; else tail="$base"; fi
+      cur=$(dirname "$cur")
+    done
+    if [ -L "$cur" ]; then
+      hops=$((hops + 1))
+      link_target=$(readlink "$cur" 2>/dev/null || true)
+      if [ -z "$link_target" ]; then
+        break
+      fi
+      case "$link_target" in
+        /*) cur="$link_target" ;;
+        *)
+          d=$(dirname "$cur")
+          if [ -d "$d" ]; then
+            d=$(cd -P "$d" 2>/dev/null && pwd -P || printf '%s' "$d")
+          fi
+          cur="${d%/}/$link_target"
+          ;;
+      esac
+      if [ -n "$tail" ]; then
+        cur="${cur%/}/$tail"
+        tail=""
+      fi
+      continue
+    fi
+    if [ -d "$cur" ]; then
+      cur=$(cd -P "$cur" 2>/dev/null && pwd -P || printf '%s' "$cur")
+    elif [ -e "$cur" ]; then
+      d=$(cd -P "$(dirname "$cur")" 2>/dev/null && pwd -P || dirname "$cur")
+      b=$(basename "$cur")
+      cur="${d%/}/$b"
+    fi
+    break
+  done
+  if [ -n "$tail" ]; then
+    cur="${cur%/}/$tail"
+  fi
+  printf '%s' "$cur" | awk '
+    {
+      n = split($0, a, "/")
+      m = 0
+      for (i = 1; i <= n; i++) {
+        if (a[i] == "" || a[i] == ".") continue
+        if (a[i] == "..") {
+          if (m > 0) m--
+          continue
+        }
+        m++
+        out[m] = a[i]
+      }
+      if (m == 0) { print "/"; exit }
+      res = ""
+      for (i = 1; i <= m; i++) res = res "/" out[i]
+      print res
+    }
+  '
+}
+
+has_repeated_root_segment() { # path_str -> returns 0 if repeated root segment detected
+  printf '%s' "$1" | awk '
+    {
+      gsub(/\\/, "/", $0)
+      n = split($0, a, "/")
+      m = 0
+      for (i = 1; i <= n; i++) {
+        if (a[i] != "") { m++; b[m] = tolower(a[i]) }
+      }
+      for (i = 2; i <= m; i++) {
+        if (b[i] ~ /^[a-z]:$/) exit 0
+      }
+      for (seg = 2; seg <= 3; seg++) {
+        for (i = 1; i <= m - seg; i++) {
+          if (b[i] == "users" || b[i] == "home" || b[i] == "var" || b[i] == "tmp" || b[i] == "private" || b[i] == "opt" || b[i] == "projects" || b[i] == "work" || b[i] == "documents") {
+            for (j = i + seg; j <= m - seg + 1; j++) {
+              ok = 1
+              for (k = 0; k < seg; k++) {
+                if (b[i + k] != b[j + k]) { ok = 0; break }
+              }
+              if (ok) exit 0
+            }
+          }
+        }
+      }
+      exit 1
+    }
+  '
+}
+
+guard_open_project_path() { # raw_path -> exit 0 if safe, print JSON error & return 2 if blocked
+  local raw="$1"
+  if [ -z "$raw" ]; then
+    printf '{"ok":false,"code":"EMPTY_PROJECT_PATH","rawPath":"","resolvedPath":null,"reason":"Project open path must not be empty (#35)"}\n' >&2
+    return 2
+  fi
+  local norm_slash
+  norm_slash=$(printf '%s' "$raw" | tr '\\' '/')
+  local resolved
+  resolved=$(resolve_physical_path "$raw")
+
+  case "/$norm_slash/" in
+    */../*)
+      printf '{"ok":false,"code":"RELATIVE_PARENT_SEGMENT_BLOCKED","rawPath":%s,"resolvedPath":%s,"reason":"Project open path contains .. traversal segment; use canonical absolute path to avoid nested-directory PCB save corruption (#35)"}\n' \
+        "$(json_string "$raw")" "$(json_string "$resolved")" >&2
+      return 2
+      ;;
+  esac
+
+  if has_repeated_root_segment "$raw" || has_repeated_root_segment "$resolved"; then
+    printf '{"ok":false,"code":"REPEATED_ROOT_PATH_DETECTED","rawPath":%s,"resolvedPath":%s,"reason":"Project open path contains repeated root path segments (#35)"}\n' \
+      "$(json_string "$raw")" "$(json_string "$resolved")" >&2
+    return 2
+  fi
+
+  if [ -n "${EASYEDA_ALLOWED_ROOTS:-}" ]; then
+    local matched=0 old_ifs="$IFS" root_item root_res had_noglob=0
+    case "$-" in *f*) had_noglob=1 ;; esac
+    set -f
+    IFS=':'
+    for root_item in $EASYEDA_ALLOWED_ROOTS; do
+      [ -n "$root_item" ] || continue
+      root_res=$(resolve_physical_path "$root_item")
+      if [ "$root_res" = "/" ]; then
+        matched=1
+        break
+      fi
+      root_res="${root_res%/}"
+      if [ "$resolved" = "$root_res" ] || [ "${resolved#"$root_res"/}" != "$resolved" ]; then
+        matched=1
+        break
+      fi
+    done
+    IFS="$old_ifs"
+    [ "$had_noglob" -eq 0 ] && set +f
+    if [ "$matched" -ne 1 ]; then
+      printf '{"ok":false,"code":"OUTSIDE_ALLOWED_ROOTS","rawPath":%s,"resolvedPath":%s,"allowedRoots":%s,"reason":"Resolved project path (after symlink resolution) escapes EASYEDA_ALLOWED_ROOTS (#35)"}\n' \
+        "$(json_string "$raw")" "$(json_string "$resolved")" "$(json_string "$EASYEDA_ALLOWED_ROOTS")" >&2
+      return 2
+    fi
+  fi
+  return 0
+}
+
+guard_exec_open_args() { # cli_args...
+  local is_open=0 cmd_pos=0 first_cmd="" arg="" expect_val=0 skip_val=0 after_dd=0
+  for arg in "$@"; do
+    if [ "$is_open" -eq 0 ]; then
+      if [ "$skip_val" -eq 1 ]; then
+        skip_val=0
+        continue
+      fi
+      case "$arg" in
+        --timeout|--session|--edition|--mode|--format|--output|--cwd|--log-level|--search|--class-name|--method-name)
+          skip_val=1
+          continue
+          ;;
+        -*)
+          continue
+          ;;
+      esac
+      cmd_pos=$((cmd_pos + 1))
+      if [ "$cmd_pos" -eq 1 ]; then
+        first_cmd="$arg"
+        if [ "$arg" = "open" ]; then
+          is_open=1
+        fi
+      elif [ "$cmd_pos" -eq 2 ] && [ "$first_cmd" = "project" ] && [ "$arg" = "open" ]; then
+        is_open=1
+      else
+        return 0
+      fi
+      continue
+    fi
+
+    if [ "$expect_val" -eq 1 ]; then
+      guard_open_project_path "$arg" || return $?
+      expect_val=0
+      continue
+    fi
+    if [ "$skip_val" -eq 1 ]; then
+      skip_val=0
+      continue
+    fi
+    if [ "$after_dd" -eq 1 ]; then
+      guard_open_project_path "$arg" || return $?
+      continue
+    fi
+    case "$arg" in
+      --)
+        after_dd=1
+        ;;
+      -f|--file|--project|--path)
+        expect_val=1
+        ;;
+      -f=*|--file=*|--project=*|--path=*)
+        guard_open_project_path "${arg#*=}" || return $?
+        ;;
+      --timeout|--session|--edition|--mode|--format|--output|--cwd|--log-level|--search|--class-name|--method-name)
+        skip_val=1
+        ;;
+      -*)
+        ;;
+      *)
+        guard_open_project_path "$arg" || return $?
+        ;;
+    esac
+  done
+  if [ "$expect_val" -eq 1 ]; then
+    guard_open_project_path "" || return $?
+  fi
+  return 0
+}
+
 run_buffered() { # out_file, err_file, cli_args...
   local out_f="$1" err_f="$2"
   shift 2
@@ -202,6 +435,7 @@ resolve_cli || exit 1
 case "$SUBCMD" in
   exec)
     [ $# -gt 0 ] || { echo "exec requires CLI arguments" >&2; exit 2; }
+    guard_exec_open_args "$@" || exit 2
     out_f="$TMPD/exec.out"
     err_f="$TMPD/exec.err"
     run_buffered "$out_f" "$err_f" "$@"

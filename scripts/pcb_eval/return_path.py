@@ -18,18 +18,21 @@ Hard guarantees:
 
 from __future__ import annotations
 
+import hashlib
 import heapq
 import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from .routing_strategy import DIFF_CLK_NET_RX, SW_NET_RX
+from .net_roles import DIFF_CLK_NET_NAME_RX as DIFF_CLK_NET_RX, SW_NET_NAME_RX as SW_NET_RX
 from .snapshot import load_pcb_snapshot
 from .trace_graph import (
     GND_NET_RX,
     _build_net_graph,
     _build_pad_catalog,
     _dist,
+    _fills_overlap,
     _merge_gnd_islands_by_layer,
+    _point_in_fill,
     _point_in_polygon,
     _point_to_segment,
     _polygon_from_region,
@@ -44,6 +47,174 @@ RETURN_PATH_SCHEMA_VERSION = "pcb-return-path/1.0"
 def _r4(v: float) -> float:
     rv = round(float(v), 4)
     return 0.0 if rv == 0.0 else rv
+
+
+def _stable_return_event_id(
+    net: str,
+    sig_layer: str,
+    ref_layer: Optional[str],
+    event_kind: str,
+    mid_xy: Tuple[float, float],
+) -> str:
+    """Geometry-anchored deterministic event ID invariant to track segmentation."""
+    raw = f"{net}|{sig_layer}|{ref_layer or 'none'}|{event_kind}|{round(mid_xy[0] + 1e-9, 2)}|{round(mid_xy[1] + 1e-9, 2)}"
+    return f"RP-{hashlib.sha256(raw.encode('utf-8')).hexdigest()[:10].upper()}"
+
+
+def _dielectric_distance_between_layers(
+    stackup: Optional[Dict[str, Any]],
+    layer_a: str,
+    layer_b: str,
+) -> Optional[float]:
+    """Sum verified dielectric layer thicknesses between two copper layers in stackup."""
+    if not isinstance(stackup, dict) or not layer_a or not layer_b or layer_a == layer_b:
+        return None
+    layers = stackup.get("layers") or []
+    idx_map = {ly.get("id"): i for i, ly in enumerate(layers) if ly.get("id")}
+    if layer_a not in idx_map or layer_b not in idx_map:
+        return None
+    lo, hi = sorted((idx_map[layer_a], idx_map[layer_b]))
+    between = layers[lo + 1 : hi]
+    if not between:
+        return None
+    diel = [ly for ly in between if str(ly.get("type") or "").lower() != "copper"]
+    if not diel:
+        return None
+    if any(ly.get("thicknessMm") is None for ly in diel):
+        return None
+    return _r4(sum(float(ly["thicknessMm"]) for ly in diel))
+
+
+def resolve_signal_reference_layer(
+    sig_layer: str,
+    snap: Dict[str, Any],
+    available_gnd_layers: Sequence[str],
+    *,
+    sample_pts: Optional[Sequence[Tuple[float, float]]] = None,
+    coverage_counter: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """
+    Issue #28 unified reference-layer selection shared by `return_path.py` and `trace_graph.py`.
+
+    Rules:
+    - Always reports `signalLayer`, `candidateLayers`, `referenceLayer`, `layerGap`,
+      `dielectricDistanceMm`, `adjacency` (`adjacent` | `remote_only` | `none`),
+      `confirmedAdjacentReference`, and `selectionBasis`.
+    - Strictly prefers physically adjacent copper layers (`layerGap == 1`) that carry
+      rebuilt GND copper — NEVER silently jumps over a slotted adjacent plane to a
+      remote plane just because coverage is slightly higher!
+    - When a signal layer (e.g., 4-layer L4) has NO GND copper on its adjacent layer
+      (L3) and only a remote plane (L2) exists, sets `adjacency = "remote_only"` and
+      `confirmedAdjacentReference = False` so callers NEVER claim a confirmed adjacent
+      reference!
+    """
+    stackup = snap.get("stackup")
+    has_verified_stackup = bool(isinstance(stackup, dict) and len([ly for ly in (stackup.get("layers") or []) if ly.get("type") == "copper"]) >= 2)
+    stack_copper = [ly["id"] for ly in ((stackup or {}).get("layers") or []) if ly.get("type") == "copper" and ly.get("id")]
+    if len(stack_copper) < 2:
+        stack_copper = ["top", "bottom"]
+
+    avail_set = {rl for rl in available_gnd_layers if rl and rl != sig_layer}
+    candidates_info: List[Dict[str, Any]] = []
+
+    sig_idx = stack_copper.index(sig_layer) if sig_layer in stack_copper else None
+    for rl in sorted(avail_set):
+        rl_idx = stack_copper.index(rl) if rl in stack_copper else None
+        # NEVER default unmapped layers to gap=1 (prevents falsely marking remote L2 as adjacent on L4!)
+        if sig_idx is not None and rl_idx is not None:
+            gap: Optional[int] = abs(sig_idx - rl_idx)
+            is_adj = gap == 1
+        elif (not has_verified_stackup) and {sig_layer, rl} == {"top", "bottom"}:
+            # 2-layer board without explicit stackup dict: top <-> bottom are adjacent
+            gap = 1
+            is_adj = True
+        else:
+            gap = None
+            is_adj = False
+        diel_mm = _dielectric_distance_between_layers(stackup, sig_layer, rl)
+        cov = int(coverage_counter(rl, sample_pts)) if (coverage_counter is not None and sample_pts) else 0
+        candidates_info.append(
+            {
+                "layer": rl,
+                "layerGap": gap,
+                "isAdjacent": is_adj,
+                "dielectricDistanceMm": diel_mm,
+                "sampleCoverage": cov,
+            }
+        )
+
+    if not candidates_info:
+        return {
+            "signalLayer": sig_layer,
+            "referenceLayer": None,
+            "candidateLayers": [],
+            "layerGap": None,
+            "dielectricDistanceMm": None,
+            "adjacency": "none",
+            "confirmedAdjacentReference": False,
+            "selectionBasis": "no_rebuilt_gnd_reference_layer",
+        }
+
+    adjacent_cands = [c for c in candidates_info if c["isAdjacent"]]
+    if adjacent_cands:
+        # Prefer closest dielectric distance among adjacent GND planes, then highest coverage, then deterministic layer id
+        chosen = min(
+            adjacent_cands,
+            key=lambda c: (
+                c["dielectricDistanceMm"] if c["dielectricDistanceMm"] is not None else 1e9,
+                -c["sampleCoverage"],
+                c["layer"],
+            ),
+        )
+        return {
+            "signalLayer": sig_layer,
+            "referenceLayer": chosen["layer"],
+            "candidateLayers": candidates_info,
+            "layerGap": chosen["layerGap"],
+            "dielectricDistanceMm": chosen["dielectricDistanceMm"],
+            "adjacency": "adjacent",
+            "confirmedAdjacentReference": True,
+            "selectionBasis": "adjacent_stackup_gnd_plane",
+        }
+
+    # No adjacent GND plane exists (e.g., 4-layer L4 with GND only on remote L2, or unmapped layer ID!)
+    chosen = min(
+        candidates_info,
+        key=lambda c: (
+            c["layerGap"] if c["layerGap"] is not None else 999,
+            c["dielectricDistanceMm"] if c["dielectricDistanceMm"] is not None else 1e9,
+            -c["sampleCoverage"],
+            c["layer"],
+        ),
+    )
+    if chosen["layerGap"] is None:
+        return {
+            "signalLayer": sig_layer,
+            "referenceLayer": chosen["layer"],
+            "candidateLayers": candidates_info,
+            "layerGap": None,
+            "dielectricDistanceMm": chosen["dielectricDistanceMm"],
+            "adjacency": "unknown",
+            "confirmedAdjacentReference": False,
+            "selectionBasis": "unmapped_stackup_layer_cannot_confirm_adjacency",
+        }
+    adj_expected = []
+    if sig_idx is not None:
+        if sig_idx - 1 >= 0:
+            adj_expected.append(stack_copper[sig_idx - 1])
+        if sig_idx + 1 < len(stack_copper):
+            adj_expected.append(stack_copper[sig_idx + 1])
+    return {
+        "signalLayer": sig_layer,
+        "referenceLayer": chosen["layer"],
+        "candidateLayers": candidates_info,
+        "layerGap": chosen["layerGap"],
+        "dielectricDistanceMm": chosen["dielectricDistanceMm"],
+        "adjacency": "remote_only",
+        "confirmedAdjacentReference": False,
+        "missingAdjacentLayers": adj_expected,
+        "selectionBasis": f"remote_fallback_no_adjacent_gnd_on_{','.join(adj_expected) or 'adjacent'}",
+    }
 
 
 def _req_finite(val: Any, label: str, *, positive: bool = False, nonneg: bool = False) -> float:
@@ -204,6 +375,7 @@ def analyze_return_path(
     min_bridge_mm: float = 1.0,
     stitch_radius_mm: float = 3.0,
     antipad_clearance_mm: float = 0.25,
+    allow_unanchored_gnd_when_no_gnd_pads: bool = False,
 ) -> Dict[str, Any]:
     """
     Audit reference-plane return path continuity, copper fill integrity, narrow
@@ -239,14 +411,22 @@ def analyze_return_path(
                 "unconnectedStitchingViaCount": 0,
                 "antipadBreakCount": 0,
                 "referenceInterruptionCount": 0,
+                "sameNetViaExitCount": 0,
+                "adjacentAntipadCount": 0,
+                "copperBreakCount": 0,
+                "slotCrossingCount": 0,
+                "remoteReferenceCount": 0,
                 "layerChangeReturnIssueCount": 0,
                 "rewardsRawViaCount": False,
             },
+            "referenceLayerSelections": {},
             "floatingIslands": [],
             "narrowBridges": [],
             "unconnectedStitchingVias": [],
             "antipadBreaks": [],
             "referenceInterruptions": [],
+            "sameNetViaExits": [],
+            "returnPathEvents": [],
             "layerChangeAudits": [],
             "decouplingLoops": [],
             "notes": [
@@ -279,11 +459,14 @@ def analyze_return_path(
     antipad_breaks: List[Dict[str, Any]] = []
 
     fill_polys: Dict[str, List[Dict[str, float]]] = {}
+    fill_holes_by_id: Dict[str, List[List[Dict[str, float]]]] = {}
     fills_by_net: Dict[str, List[Tuple[Dict[str, Any], List[Dict[str, float]]]]] = {}
     fills_by_nl: Dict[Tuple[str, str], List[Tuple[Dict[str, Any], List[Dict[str, float]]]]] = {}
     for fc in filled:
         poly = _polygon_from_region(fc)
         fill_polys[fc["id"]] = poly
+        if fc.get("holes"):
+            fill_holes_by_id[fc["id"]] = [h for h in fc["holes"] if len(h) >= 3]
         fnet = fc.get("net") or ""
         fills_by_net.setdefault(fnet, []).append((fc, poly))
         fills_by_nl.setdefault((fnet, fc["layer"]), []).append((fc, poly))
@@ -302,14 +485,16 @@ def analyze_return_path(
             adj_r.setdefault(a, set()).add(b)
             adj_r.setdefault(b, set()).add(a)
 
-        # Overlapping same-layer fills
+        # Overlapping same-layer fills (hole-aware so islands inside cutout holes never falsely merge!)
         for i in range(len(fitems)):
             fci, polyi = fitems[i]
             ni = ("fill", fci["id"])
             adj_r.setdefault(ni, set())
             for j in range(i + 1, len(fitems)):
                 fcj, polyj = fitems[j]
-                if fci["layer"] == fcj["layer"] and _polygons_overlap(polyi, polyj, tol=0.05):
+                if fci["layer"] == fcj["layer"] and _fills_overlap(
+                    polyi, fill_holes_by_id.get(fci["id"]), polyj, fill_holes_by_id.get(fcj["id"]), tol=0.05
+                ):
                     _link(ni, ("fill", fcj["id"]))
 
         # Track-to-track & track-to-fill links on same layer
@@ -318,7 +503,8 @@ def analyze_return_path(
             tly = trk["layer"]
             ta, tb = (trk["x1Mm"], trk["y1Mm"]), (trk["x2Mm"], trk["y2Mm"])
             for fc, poly in fitems:
-                if fc["layer"] == tly and (_point_in_polygon(ta, poly, tol=0.05) or _point_in_polygon(tb, poly, tol=0.05)):
+                f_holes = fill_holes_by_id.get(fc["id"])
+                if fc["layer"] == tly and (_point_in_fill(ta, poly, f_holes, tol=0.05) or _point_in_fill(tb, poly, f_holes, tol=0.05)):
                     _link(nt, ("fill", fc["id"]))
             for tj in range(ti + 1, len(net_trks_f)):
                 ot = net_trks_f[tj]
@@ -334,7 +520,7 @@ def analyze_return_path(
             vpt = (vi["xMm"], vi["yMm"])
             vlys = set(vi.get("layers") or [vi["startLayer"], vi["endLayer"]])
             for fc, poly in fitems:
-                if fc["layer"] in vlys and _point_in_polygon(vpt, poly, tol=0.05):
+                if fc["layer"] in vlys and _point_in_fill(vpt, poly, fill_holes_by_id.get(fc["id"]), tol=0.05):
                     _link(nv, ("fill", fc["id"]))
             for trk in net_trks_f:
                 if trk["layer"] in vlys:
@@ -351,7 +537,7 @@ def analyze_return_path(
             prad = max(0.25, max(float(p.get("widthMm") or 0.5), float(p.get("heightMm") or 0.5)) * 0.6)
             seeds.append(npad)
             for fc, poly in fitems:
-                if fc["layer"] in plys and _point_in_polygon(ppt, poly, tol=0.05):
+                if fc["layer"] in plys and _point_in_fill(ppt, poly, fill_holes_by_id.get(fc["id"]), tol=0.05):
                     _link(npad, ("fill", fc["id"]))
             for trk in net_trks_f:
                 if trk["layer"] in plys:
@@ -391,7 +577,11 @@ def analyze_return_path(
 
         for i in range(n):
             for j in range(i + 1, n):
-                if _polygons_overlap(items[i][1], items[j][1], tol=0.05):
+                if _fills_overlap(
+                    items[i][1], fill_holes_by_id.get(items[i][0]["id"]),
+                    items[j][1], fill_holes_by_id.get(items[j][0]["id"]),
+                    tol=0.05,
+                ):
                     ri, rj = find(i), find(j)
                     if ri != rj:
                         parent[ri] = rj
@@ -416,9 +606,10 @@ def analyze_return_path(
                     }
                 )
 
-        # Narrow copper bridge detection on each polygon
+        # Narrow copper bridge detection on each polygon (including cutout holes as voids!)
         for fc, poly in items:
-            bridge = _polygon_min_bridge_width_mm(poly, slots_polys, min_bridge_mm)
+            fc_voids = slots_polys + fill_holes_by_id.get(fc["id"], [])
+            bridge = _polygon_min_bridge_width_mm(poly, fc_voids, min_bridge_mm)
             if bridge is not None:
                 narrow_bridges.append(
                     {
@@ -437,7 +628,21 @@ def analyze_return_path(
                 )
 
     # 2) Anti-pad break detection + collect piercing anti-pad circles per layer for trace return-path subtraction!
+    # Also register ALL non-GND vias piercing any copper layer in `antipad_circles_by_layer`
+    # so already-cut-out anti-pad holes in real exported `filledCopper` are STILL recognized
+    # as `adjacent_antipad` rather than misclassified as `slot_crossing`!
     antipad_circles_by_layer: Dict[str, List[Tuple[float, float, float, str, str]]] = {}
+    seen_ap_via_layer: Set[Tuple[str, str]] = set()
+    for vi in vias:
+        vnet = vi.get("net") or ""
+        if GND_NET_RX.match(vnet):
+            continue
+        r_anti = (float(vi.get("outerMm") or vi.get("drillMm") or 0.45) * 0.5) + antipad_clearance_mm
+        for vly in (vi.get("layers") or [vi["startLayer"], vi["endLayer"]]):
+            key_vl = (vly, vi["id"])
+            if key_vl not in seen_ap_via_layer:
+                seen_ap_via_layer.add(key_vl)
+                antipad_circles_by_layer.setdefault(vly, []).append((vi["xMm"], vi["yMm"], r_anti, vnet, vi["id"]))
     for fc in filled:
         fnet = fc.get("net") or ""
         if not GND_NET_RX.match(fnet):
@@ -453,7 +658,6 @@ def analyze_return_path(
             if _point_in_polygon((vi["xMm"], vi["yMm"]), poly, tol=0.05):
                 r_anti = (float(vi.get("outerMm") or vi.get("drillMm") or 0.45) * 0.5) + antipad_clearance_mm
                 piercing_vias.append((vi, r_anti))
-                antipad_circles_by_layer.setdefault(fly, []).append((vi["xMm"], vi["yMm"], r_anti, vi.get("net") or "", vi["id"]))
         if len(piercing_vias) >= 2:
             m = len(piercing_vias)
             vis_p: Set[int] = set()
@@ -512,7 +716,7 @@ def analyze_return_path(
         for ly in v_layers:
             hit_fill = any(
                 fc["id"] in connected_fills_ids and fc["layer"] == ly and fc.get("net") == vnet
-                and _point_in_polygon((vx, vy), fill_polys[fc["id"]], tol=0.05)
+                and _point_in_fill((vx, vy), fill_polys[fc["id"]], fill_holes_by_id.get(fc["id"]), tol=0.05)
                 for fc in filled
             )
             hit_trk = any(
@@ -555,38 +759,67 @@ def analyze_return_path(
         if fc["id"] in connected_fills_ids:
             ref_fills_by_layer.setdefault(fc["layer"], []).append((fc["id"], fc.get("net") or "", fill_polys[fc["id"]]))
 
-    def _in_antipad_void(pt: Tuple[float, float], ref_ly: str, sig_net: Optional[str]) -> bool:
-        for ax, ay, ar, anet, _ in antipad_circles_by_layer.get(ref_ly, []):
+    def _antipad_hits_at(pt: Tuple[float, float], ref_ly: str, sig_net: Optional[str]) -> List[Tuple[str, str]]:
+        """Return list of (viaId, viaNet) whose anti-pad void on `ref_ly` contains `pt`."""
+        out_hits: List[Tuple[str, str]] = []
+        for ax, ay, ar, anet, avid in antipad_circles_by_layer.get(ref_ly, []):
             if sig_net is not None and anet == sig_net:
                 continue
             if _dist(pt, (ax, ay)) < ar - 1e-4:
-                return True
-        return False
+                out_hits.append((avid, anet))
+        return out_hits
+
+    def _in_antipad_void(pt: Tuple[float, float], ref_ly: str, sig_net: Optional[str]) -> bool:
+        return len(_antipad_hits_at(pt, ref_ly, sig_net)) > 0
+
+    def _same_net_via_near(pt: Tuple[float, float], sig_net: str, ref_ly: str) -> Optional[Dict[str, Any]]:
+        """Check whether `pt` sits inside/at the exit collar of a same-net via piercing `ref_ly`."""
+        for vi in vias:
+            if vi.get("net") != sig_net:
+                continue
+            vlys = set(vi.get("layers") or [vi["startLayer"], vi["endLayer"]])
+            if ref_ly not in vlys:
+                continue
+            r_exit = max(0.30, (float(vi.get("outerMm") or vi.get("drillMm") or 0.45) * 0.5) + antipad_clearance_mm + 0.08)
+            if _dist(pt, (vi["xMm"], vi["yMm"])) <= r_exit:
+                return vi
+        return None
 
     def _ref_net_at(pt: Tuple[float, float], ref_ly: str, sig_net: Optional[str] = None) -> Optional[str]:
         if any(_point_in_polygon(pt, sl, tol=-1e-4) for sl in slots_polys):
             return None
         if _in_antipad_void(pt, ref_ly, sig_net):
             return None
-        for _, rnet, poly in ref_fills_by_layer.get(ref_ly, []):
-            if _point_in_polygon(pt, poly, tol=1e-4):
+        for fid, rnet, poly in ref_fills_by_layer.get(ref_ly, []):
+            if _point_in_fill(pt, poly, fill_holes_by_id.get(fid), tol=1e-4):
                 return rnet
         return None
 
-    gnd_islands = _merge_gnd_islands_by_layer([fc for fc in filled if fc["id"] in connected_fills_ids])
+    gnd_fills_for_ref = [fc for fc in filled if fc["id"] in connected_fills_ids]
+    if allow_unanchored_gnd_when_no_gnd_pads and not any(GND_NET_RX.match(p.get("net") or "") for p in all_pads):
+        gnd_fills_for_ref = list(filled)
+    gnd_islands = _merge_gnd_islands_by_layer(gnd_fills_for_ref)
 
     def _gnd_island_at(pt: Tuple[float, float], ref_ly: str, sig_net: Optional[str] = None) -> Optional[int]:
         if any(_point_in_polygon(pt, sl, tol=-1e-4) for sl in slots_polys):
             return None
         if _in_antipad_void(pt, ref_ly, sig_net):
             return None
-        for iid, poly in gnd_islands.get(ref_ly, []):
-            if _point_in_polygon(pt, poly, tol=1e-4):
+        for iid, poly, holes in gnd_islands.get(ref_ly, []):
+            if _point_in_fill(pt, poly, holes, tol=1e-4):
+                return iid
+        return None
+
+    # Also detect raw copper presence ignoring antipads (helps classify adjacent_antipad vs true copper slot!)
+    def _raw_gnd_island_ignoring_antipad(pt: Tuple[float, float], ref_ly: str) -> Optional[int]:
+        if any(_point_in_polygon(pt, sl, tol=-1e-4) for sl in slots_polys):
+            return None
+        for iid, poly, holes in gnd_islands.get(ref_ly, []):
+            if _point_in_fill(pt, poly, holes, tol=1e-4):
                 return iid
         return None
 
     target_nets: Optional[Set[str]] = {str(n).strip() for n in critical_nets} if critical_nets else None
-    reference_interruptions: List[Dict[str, Any]] = []
 
     prims: List[Tuple[str, str, str, List[Tuple[float, float]]]] = []
     for t in tracks:
@@ -612,44 +845,198 @@ def analyze_return_path(
         if len(pts) >= 2:
             prims.append((ar["id"], n, ar["layer"], pts))
 
-    # Build copper layer stackup order early so BOTH section 4 (trace continuity) and section 5 (layer changes)
-    # prefer truly adjacent reference planes on 4+ layer boards!
     stack_copper = [ly["id"] for ly in ((snap.get("stackup") or {}).get("layers") or []) if ly.get("type") == "copper"]
     if len(stack_copper) < 2:
         stack_copper = ["top", "bottom"]
 
-    prim_meta: List[Tuple[str, str, str, str, List[Tuple[float, float]], List[Optional[int]]]] = []
-    for pid, net, ly, pts in prims:
-        ref_layers = [rl for rl in sorted(gnd_islands.keys()) if rl != ly]
-        if ly in stack_copper:
-            s_idx = stack_copper.index(ly)
-            adj_gnd = [stack_copper[k] for k in (s_idx - 1, s_idx + 1) if 0 <= k < len(stack_copper) and stack_copper[k] in gnd_islands]
-            if adj_gnd:
-                ref_layers = adj_gnd
-        if not ref_layers:
-            continue
-        best_rl = max(ref_layers, key=lambda rl: (sum(1 for pt in pts if _gnd_island_at(pt, rl, net) is not None), rl))
-        hits = [_gnd_island_at(pt, best_rl, net) for pt in pts]
-        prim_meta.append((pid, net, ly, best_rl, pts, hits))
+    # Record per-signal-layer unified reference layer selection (Issue #28!)
+    reference_layer_selections: Dict[str, Dict[str, Any]] = {}
+    all_sig_layers = sorted(set(stack_copper) | {ly for _, _, ly, _ in prims})
+    for sly in all_sig_layers:
+        reference_layer_selections[sly] = resolve_signal_reference_layer(sly, snap, sorted(gnd_islands.keys()))
 
-        # (b) 100%-unreferenced signal segment when an adjacent GND plane exists
-        if not any(h is not None for h in hits):
+    def _classify_gap_span(
+        net: str,
+        sig_ly: str,
+        ref_ly: str,
+        gap_pts: Sequence[Tuple[float, float]],
+        gap_len: float,
+        *,
+        full_unreferenced: bool = False,
+        bridged_different_islands: bool = False,
+    ) -> Tuple[str, str, str, List[str], List[str], str]:
+        """
+        Classify a return-path gap into one of the 4 Issue #28 categories:
+          - same_net_via_exit (severity='info', NOT a ground-plane break!)
+          - adjacent_antipad  (severity='warning', localized other-net via anti-pad void)
+          - copper_break      (severity='warning', full/long trace outside reference pour)
+          - slot_crossing     (severity='error', true plane split / cutout slot crossing)
+        Returns (event_kind, code, severity, antipad_via_ids, antipad_via_nets, risk_reason).
+        """
+        mid_pt = gap_pts[len(gap_pts) // 2]
+        # 1) Check same-net via exit FIRST (e.g., BIAS gap 0.03 mm from same-net via!)
+        if not full_unreferenced and gap_len <= 1.2:
+            sn_via = (
+                _same_net_via_near(mid_pt, net, ref_ly)
+                or _same_net_via_near(gap_pts[0], net, ref_ly)
+                or _same_net_via_near(gap_pts[-1], net, ref_ly)
+            )
+            if sn_via is not None:
+                # Confirm the gap isn't actually a long board slot crossing far from the via
+                if all(_dist(pt, (sn_via["xMm"], sn_via["yMm"])) <= max(0.85, (float(sn_via.get("outerMm") or 0.5) * 0.5) + antipad_clearance_mm + 0.35) for pt in gap_pts):
+                    return (
+                        "same_net_via_exit",
+                        "SAME_NET_VIA_EXIT",
+                        "info",
+                        [sn_via["id"]],
+                        [net],
+                        f"Localized exit collar around same-net via '{sn_via['id']}' on '{net}'; does not indicate a severed GND plane",
+                    )
+
+        # 2) Check whether gap samples are caused by other-net anti-pad voids while underlying GND copper surrounds them
+        ap_ids: Set[str] = set()
+        ap_nets: Set[str] = set()
+        ap_covered_samples = 0
+        raw_copper_under = 0
+        for pt in gap_pts:
+            hits_ap = _antipad_hits_at(pt, ref_ly, net)
+            if hits_ap:
+                ap_covered_samples += 1
+                for avid, anet in hits_ap:
+                    ap_ids.add(avid)
+                    if anet:
+                        ap_nets.add(anet)
+            if _raw_gnd_island_ignoring_antipad(pt, ref_ly) is not None:
+                raw_copper_under += 1
+
+        if ap_ids and not full_unreferenced and ap_covered_samples >= max(1, len(gap_pts) - 2):
+            if (not bridged_different_islands) or (len(ap_ids) == 1 and gap_len <= 1.8):
+                return (
+                    "adjacent_antipad",
+                    "ADJACENT_ANTIPAD_VOID",
+                    "warning",
+                    sorted(ap_ids),
+                    sorted(ap_nets),
+                    f"Signal '{net}' passes over localized anti-pad clearance of neighboring via(s) {sorted(ap_ids)} (nets {sorted(ap_nets)}) on '{ref_ly}'",
+                )
+
+        if full_unreferenced:
+            return (
+                "copper_break",
+                "COPPER_BREAK_UNREFERENCED",
+                "warning",
+                sorted(ap_ids),
+                sorted(ap_nets),
+                f"Signal '{net}' ({sig_ly}) runs completely outside '{ref_ly}' reference copper (missing reference strip)",
+            )
+
+        return (
+            "slot_crossing",
+            "GROUND_SLOT_CROSSING",
+            "error",
+            sorted(ap_ids),
+            sorted(ap_nets),
+            f"Signal '{net}' ({sig_ly}) crosses a reference GND plane split/slot on '{ref_ly}'",
+        )
+
+    def _refine_gap_boundary(
+        p_in: Tuple[float, float], p_out: Tuple[float, float], rl: str, net_name: str
+    ) -> Tuple[float, float]:
+        """Binary-search exact copper boundary between covered p_in and uncovered p_out (< 1e-4 mm)."""
+        lo_x, lo_y = p_in
+        hi_x, hi_y = p_out
+        for _ in range(14):
+            mx, my = (lo_x + hi_x) * 0.5, (lo_y + hi_y) * 0.5
+            if _gnd_island_at((mx, my), rl, net_name) is not None:
+                lo_x, lo_y = mx, my
+            else:
+                hi_x, hi_y = mx, my
+        return (hi_x, hi_y)
+
+    raw_events: List[Dict[str, Any]] = []
+    prim_meta: List[Tuple[str, str, str, str, Dict[str, Any], List[Tuple[float, float]], List[Optional[int]]]] = []
+    # Pre-index primitive endpoints per (net, layer) so we know whether an uncovered end is a true open exterior end
+    # or connects to another same-(net, layer) primitive (prevents double-counting split >5 mm slots & exterior runs!)
+    prim_endpoints_by_nl: Dict[Tuple[str, str], List[Tuple[str, Tuple[float, float]]]] = {}
+    for pid, net, ly, pts in prims:
+        prim_endpoints_by_nl.setdefault((net, ly), []).append((pid, pts[0]))
+        prim_endpoints_by_nl[(net, ly)].append((pid, pts[-1]))
+
+    def _end_connects_to_sibling_prim(pid_cur: str, net_cur: str, ly_cur: str, pt_cur: Tuple[float, float]) -> bool:
+        for opid, opt in prim_endpoints_by_nl.get((net_cur, ly_cur), []):
+            if opid != pid_cur and _dist(pt_cur, opt) <= 0.08:
+                return True
+        return False
+
+    for pid, net, ly, pts in prims:
+        sel = resolve_signal_reference_layer(
+            ly,
+            snap,
+            sorted(gnd_islands.keys()),
+            sample_pts=pts,
+            coverage_counter=lambda rl, sp: sum(1 for pt in sp if _gnd_island_at(pt, rl, net) is not None),
+        )
+        best_rl = sel["referenceLayer"]
+        if not best_rl:
+            continue
+        hits = [_gnd_island_at(pt, best_rl, net) for pt in pts]
+        prim_meta.append((pid, net, ly, best_rl, sel, pts, hits))
+
+        # Issue #28: if signal layer ONLY has a remote reference layer (e.g., 4-layer L4 with GND only on L2),
+        # NEVER pretend it has a confirmed adjacent reference — emit explicit remote_reference_only event!
+        if sel["adjacency"] == "remote_only":
             full_len = sum(_dist(pts[k], pts[k + 1]) for k in range(len(pts) - 1))
-            reference_interruptions.append(
+            raw_events.append(
                 {
-                    "code": "REFERENCE_PLANE_INTERRUPTION",
+                    "eventKind": "remote_reference_only",
+                    "code": "REMOTE_REFERENCE_ONLY",
+                    "severity": "warning",
                     "net": net,
-                    "primitiveId": pid,
+                    "primitiveIds": [pid],
                     "layer": ly,
                     "referenceLayer": best_rl,
+                    "adjacency": "remote_only",
+                    "confirmedAdjacentReference": False,
+                    "dielectricDistanceMm": sel["dielectricDistanceMm"],
+                    "selectionBasis": sel["selectionBasis"],
+                    "startMm": {"xMm": _r4(pts[0][0]), "yMm": _r4(pts[0][1])},
+                    "endMm": {"xMm": _r4(pts[-1][0]), "yMm": _r4(pts[-1][1])},
+                    "gapLengthMm": _r4(full_len),
+                    "antipadViaIds": [],
+                    "antipadViaNets": [],
+                    "riskReason": (
+                        f"Signal '{net}' on '{ly}' has NO adjacent GND plane (missing {sel.get('missingAdjacentLayers', [])}); "
+                        f"only remote plane '{best_rl}' (dielectric={sel['dielectricDistanceMm']} mm) exists"
+                    ),
+                }
+            )
+
+        # (b) 100%-unreferenced signal segment outside reference pour
+        if not any(h is not None for h in hits):
+            full_len = sum(_dist(pts[k], pts[k + 1]) for k in range(len(pts) - 1))
+            ekind, ecode, esev, ap_ids, ap_nets, ereason = _classify_gap_span(
+                net, ly, best_rl, pts, full_len, full_unreferenced=True
+            )
+            raw_events.append(
+                {
+                    "eventKind": ekind,
+                    "code": ecode,
+                    "severity": esev,
+                    "net": net,
+                    "primitiveIds": [pid],
+                    "layer": ly,
+                    "referenceLayer": best_rl,
+                    "adjacency": sel["adjacency"],
+                    "confirmedAdjacentReference": sel["confirmedAdjacentReference"],
+                    "dielectricDistanceMm": sel["dielectricDistanceMm"],
+                    "selectionBasis": sel["selectionBasis"],
                     "startMm": {"xMm": _r4(pts[0][0]), "yMm": _r4(pts[0][1])},
                     "endMm": {"xMm": _r4(pts[-1][0]), "yMm": _r4(pts[-1][1])},
                     "gapLengthMm": _r4(full_len),
                     "unreferencedFullSegment": True,
-                    "message": (
-                        f"Signal '{net}' ({pid}, {ly}) runs completely outside '{best_rl}' GND reference from "
-                        f"({pts[0][0]:.2f},{pts[0][1]:.2f}) to ({pts[-1][0]:.2f},{pts[-1][1]:.2f}) mm (span {full_len:.2f} mm)"
-                    ),
+                    "antipadViaIds": ap_ids,
+                    "antipadViaNets": ap_nets,
+                    "riskReason": ereason,
                 }
             )
             continue
@@ -657,7 +1044,69 @@ def analyze_return_path(
         first_cov = next(i for i, h in enumerate(hits) if h is not None)
         last_cov = len(hits) - 1 - next(i for i, h in enumerate(reversed(hits)) if h is not None)
 
-        # (c) Contiguous interior uncovered spans AND direct sub-step island-to-island transitions (`hits[k] != hits[k+1]`)
+        # (b2) Detect localized same-net via exit OR long unreferenced exterior run (>5 mm & >=50% of trace)
+        prim_total_len = sum(_dist(pts[k], pts[k + 1]) for k in range(len(pts) - 1))
+        for end_is_start, cov_idx in ((True, first_cov), (False, last_cov)):
+            end_pt = pts[0] if end_is_start else pts[-1]
+            end_hit = hits[0] if end_is_start else hits[-1]
+            if end_hit is not None:
+                continue
+            if end_is_start:
+                bnd = _refine_gap_boundary(pts[cov_idx], pts[cov_idx - 1], best_rl, net) if cov_idx > 0 else end_pt
+                t_pts = [end_pt, bnd]
+                t_len = sum(_dist(pts[k], pts[k + 1]) for k in range(0, max(0, cov_idx - 1))) + (_dist(pts[cov_idx - 1], bnd) if cov_idx > 0 else 0.0)
+            else:
+                bnd = _refine_gap_boundary(pts[cov_idx], pts[cov_idx + 1], best_rl, net) if cov_idx + 1 < len(pts) else end_pt
+                t_pts = [bnd, end_pt]
+                t_len = (_dist(bnd, pts[cov_idx + 1]) if cov_idx + 1 < len(pts) else 0.0) + sum(_dist(pts[k], pts[k + 1]) for k in range(cov_idx + 1, len(pts) - 1))
+            sn_via = _same_net_via_near(end_pt, net, best_rl)
+            if sn_via is not None and t_len <= 1.2 and _dist(bnd, (sn_via["xMm"], sn_via["yMm"])) <= max(0.85, (float(sn_via.get("outerMm") or 0.5) * 0.5) + antipad_clearance_mm + 0.35):
+                raw_events.append(
+                    {
+                        "eventKind": "same_net_via_exit",
+                        "code": "SAME_NET_VIA_EXIT",
+                        "severity": "info",
+                        "net": net,
+                        "primitiveIds": [pid],
+                        "layer": ly,
+                        "referenceLayer": best_rl,
+                        "adjacency": sel["adjacency"],
+                        "confirmedAdjacentReference": sel["confirmedAdjacentReference"],
+                        "dielectricDistanceMm": sel["dielectricDistanceMm"],
+                        "selectionBasis": sel["selectionBasis"],
+                        "startMm": {"xMm": _r4(t_pts[0][0]), "yMm": _r4(t_pts[0][1])},
+                        "endMm": {"xMm": _r4(t_pts[1][0]), "yMm": _r4(t_pts[1][1])},
+                        "gapLengthMm": _r4(t_len),
+                        "antipadViaIds": [sn_via["id"]],
+                        "antipadViaNets": [net],
+                        "riskReason": f"Localized exit collar around same-net via '{sn_via['id']}' on '{net}'; does not indicate a severed GND plane",
+                    }
+                )
+            elif t_len > 5.0 and not _end_connects_to_sibling_prim(pid, net, ly, end_pt):
+                raw_events.append(
+                    {
+                        "eventKind": "copper_break",
+                        "code": "COPPER_BREAK_UNREFERENCED",
+                        "severity": "warning",
+                        "net": net,
+                        "primitiveIds": [pid],
+                        "layer": ly,
+                        "referenceLayer": best_rl,
+                        "adjacency": sel["adjacency"],
+                        "confirmedAdjacentReference": sel["confirmedAdjacentReference"],
+                        "dielectricDistanceMm": sel["dielectricDistanceMm"],
+                        "selectionBasis": sel["selectionBasis"],
+                        "startMm": {"xMm": _r4(t_pts[0][0]), "yMm": _r4(t_pts[0][1])},
+                        "endMm": {"xMm": _r4(t_pts[1][0]), "yMm": _r4(t_pts[1][1])},
+                        "gapLengthMm": _r4(t_len),
+                        "antipadViaIds": [],
+                        "antipadViaNets": [],
+                        "longExteriorUnreferenced": True,
+                        "riskReason": f"Signal '{net}' ({ly}) runs {t_len:.2f} mm outside '{best_rl}' reference copper",
+                    }
+                )
+
+        # (c) Contiguous interior uncovered spans AND direct sub-step island-to-island transitions
         idx = first_cov
         while idx <= last_cov:
             if hits[idx] is None:
@@ -665,69 +1114,90 @@ def analyze_return_path(
                 while idx <= last_cov and hits[idx] is None:
                     idx += 1
                 e_i = idx - 1
-                sp_a = pts[max(0, s_i - 1)]
-                sp_b = pts[min(len(pts) - 1, e_i + 1)]
-                gap_len = sum(_dist(pts[k], pts[k + 1]) for k in range(max(0, s_i - 1), min(len(pts) - 1, e_i + 1)))
-                reference_interruptions.append(
+                sp_a = _refine_gap_boundary(pts[s_i - 1], pts[s_i], best_rl, net) if s_i > 0 else pts[s_i]
+                sp_b = _refine_gap_boundary(pts[e_i + 1], pts[e_i], best_rl, net) if e_i + 1 < len(pts) else pts[e_i]
+                span_pts = pts[s_i : e_i + 1]
+                gap_len = _dist(sp_a, pts[s_i]) + sum(_dist(pts[k], pts[k + 1]) for k in range(s_i, e_i)) + _dist(pts[e_i], sp_b)
+                left_isl = hits[max(0, s_i - 1)]
+                right_isl = hits[min(len(pts) - 1, e_i + 1)]
+                diff_isl = left_isl is not None and right_isl is not None and left_isl != right_isl
+                ekind, ecode, esev, ap_ids, ap_nets, ereason = _classify_gap_span(
+                    net, ly, best_rl, span_pts, gap_len, bridged_different_islands=diff_isl
+                )
+                raw_events.append(
                     {
-                        "code": "REFERENCE_PLANE_INTERRUPTION",
+                        "eventKind": ekind,
+                        "code": ecode,
+                        "severity": esev,
                         "net": net,
-                        "primitiveId": pid,
+                        "primitiveIds": [pid],
                         "layer": ly,
                         "referenceLayer": best_rl,
+                        "adjacency": sel["adjacency"],
+                        "confirmedAdjacentReference": sel["confirmedAdjacentReference"],
+                        "dielectricDistanceMm": sel["dielectricDistanceMm"],
+                        "selectionBasis": sel["selectionBasis"],
                         "startMm": {"xMm": _r4(sp_a[0]), "yMm": _r4(sp_a[1])},
                         "endMm": {"xMm": _r4(sp_b[0]), "yMm": _r4(sp_b[1])},
                         "gapLengthMm": _r4(gap_len),
-                        "message": (
-                            f"Signal '{net}' ({pid}, {ly}) loses continuous '{best_rl}' GND reference from "
-                            f"({sp_a[0]:.2f},{sp_a[1]:.2f}) to ({sp_b[0]:.2f},{sp_b[1]:.2f}) mm (span {gap_len:.2f} mm)"
-                        ),
+                        "antipadViaIds": ap_ids,
+                        "antipadViaNets": ap_nets,
+                        "riskReason": ereason,
                     }
                 )
             else:
                 if idx + 1 <= last_cov and hits[idx + 1] is not None and hits[idx + 1] != hits[idx]:
                     sp_a, sp_b = pts[idx], pts[idx + 1]
                     gap_len = _dist(sp_a, sp_b)
-                    reference_interruptions.append(
+                    ekind, ecode, esev, ap_ids, ap_nets, ereason = _classify_gap_span(
+                        net, ly, best_rl, [sp_a, sp_b], gap_len, bridged_different_islands=True
+                    )
+                    raw_events.append(
                         {
-                            "code": "REFERENCE_PLANE_INTERRUPTION",
+                            "eventKind": ekind,
+                            "code": ecode,
+                            "severity": esev,
                             "net": net,
-                            "primitiveId": pid,
+                            "primitiveIds": [pid],
                             "layer": ly,
                             "referenceLayer": best_rl,
+                            "adjacency": sel["adjacency"],
+                            "confirmedAdjacentReference": sel["confirmedAdjacentReference"],
+                            "dielectricDistanceMm": sel["dielectricDistanceMm"],
+                            "selectionBasis": sel["selectionBasis"],
                             "startMm": {"xMm": _r4(sp_a[0]), "yMm": _r4(sp_a[1])},
                             "endMm": {"xMm": _r4(sp_b[0]), "yMm": _r4(sp_b[1])},
                             "gapLengthMm": _r4(gap_len),
-                            "message": (
-                                f"Signal '{net}' ({pid}, {ly}) jumps across a narrow '{best_rl}' GND split between "
-                                f"({sp_a[0]:.2f},{sp_a[1]:.2f}) and ({sp_b[0]:.2f},{sp_b[1]:.2f}) mm"
-                            ),
+                            "antipadViaIds": ap_ids,
+                            "antipadViaNets": ap_nets,
+                            "riskReason": ereason,
                         }
                     )
                 idx += 1
 
     # (a) Chain-level vertex-in-gap split detection across connected same-(net, layer) primitives!
-    # Catches t1 (covered -> uncovered_vertex) + t2 (uncovered_vertex -> covered) where neither segment alone brackets the gap!
+    # Also bridge multi-segment uncovered chains (e.g. t1 covered->gap + t2 fully in gap + t3 gap->covered)!
     reported_vertex_gaps: Set[Tuple[str, str, float, float]] = set()
     for i in range(len(prim_meta)):
-        pid_i, net_i, ly_i, rl_i, pts_i, hits_i = prim_meta[i]
+        pid_i, net_i, ly_i, rl_i, sel_i, pts_i, hits_i = prim_meta[i]
         if not any(h is not None for h in hits_i):
             continue
         ends_i = [(0, pts_i[0], hits_i[0]), (len(pts_i) - 1, pts_i[-1], hits_i[-1])]
         for ei_idx, ei_pt, ei_hit in ends_i:
             if ei_hit is not None:
                 continue
-            # Measure uncovered tail length on primitive i from its last covered sample to the uncovered endpoint
             if ei_idx == 0:
                 cov_i = next(k for k, h in enumerate(hits_i) if h is not None)
-                span_a = pts_i[cov_i]
-                len_i = sum(_dist(pts_i[k], pts_i[k + 1]) for k in range(0, cov_i))
+                span_a = _refine_gap_boundary(pts_i[cov_i], pts_i[cov_i - 1], rl_i, net_i) if cov_i > 0 else pts_i[cov_i]
+                tail_pts_i = pts_i[:cov_i] + [span_a]
+                len_i = sum(_dist(pts_i[k], pts_i[k + 1]) for k in range(0, max(0, cov_i - 1))) + (_dist(pts_i[cov_i - 1], span_a) if cov_i > 0 else 0.0)
             else:
                 cov_i = len(hits_i) - 1 - next(k for k, h in enumerate(reversed(hits_i)) if h is not None)
-                span_a = pts_i[cov_i]
-                len_i = sum(_dist(pts_i[k], pts_i[k + 1]) for k in range(cov_i, len(pts_i) - 1))
+                span_a = _refine_gap_boundary(pts_i[cov_i], pts_i[cov_i + 1], rl_i, net_i) if cov_i + 1 < len(pts_i) else pts_i[cov_i]
+                tail_pts_i = [span_a] + pts_i[cov_i + 1 :]
+                len_i = (_dist(span_a, pts_i[cov_i + 1]) if cov_i + 1 < len(pts_i) else 0.0) + sum(_dist(pts_i[k], pts_i[k + 1]) for k in range(cov_i + 1, len(pts_i) - 1))
             for j in range(i + 1, len(prim_meta)):
-                pid_j, net_j, ly_j, rl_j, pts_j, hits_j = prim_meta[j]
+                pid_j, net_j, ly_j, rl_j, sel_j, pts_j, hits_j = prim_meta[j]
                 if net_j != net_i or ly_j != ly_i or rl_j != rl_i or not any(h is not None for h in hits_j):
                     continue
                 for ej_idx, ej_pt, ej_hit in ((0, pts_j[0], hits_j[0]), (len(pts_j) - 1, pts_j[-1], hits_j[-1])):
@@ -739,30 +1209,284 @@ def analyze_return_path(
                     reported_vertex_gaps.add(vkey)
                     if ej_idx == 0:
                         cov_j = next(k for k, h in enumerate(hits_j) if h is not None)
-                        span_b = pts_j[cov_j]
-                        len_j = sum(_dist(pts_j[k], pts_j[k + 1]) for k in range(0, cov_j))
+                        span_b = _refine_gap_boundary(pts_j[cov_j], pts_j[cov_j - 1], rl_j, net_j) if cov_j > 0 else pts_j[cov_j]
+                        tail_pts_j = pts_j[:cov_j] + [span_b]
+                        len_j = sum(_dist(pts_j[k], pts_j[k + 1]) for k in range(0, max(0, cov_j - 1))) + (_dist(pts_j[cov_j - 1], span_b) if cov_j > 0 else 0.0)
                     else:
                         cov_j = len(hits_j) - 1 - next(k for k, h in enumerate(reversed(hits_j)) if h is not None)
-                        span_b = pts_j[cov_j]
-                        len_j = sum(_dist(pts_j[k], pts_j[k + 1]) for k in range(cov_j, len(pts_j) - 1))
+                        span_b = _refine_gap_boundary(pts_j[cov_j], pts_j[cov_j + 1], rl_j, net_j) if cov_j + 1 < len(pts_j) else pts_j[cov_j]
+                        tail_pts_j = [span_b] + pts_j[cov_j + 1 :]
+                        len_j = (_dist(span_b, pts_j[cov_j + 1]) if cov_j + 1 < len(pts_j) else 0.0) + sum(_dist(pts_j[k], pts_j[k + 1]) for k in range(cov_j + 1, len(pts_j) - 1))
                     tot_gap = len_i + len_j
-                    reference_interruptions.append(
+                    ekind, ecode, esev, ap_ids, ap_nets, ereason = _classify_gap_span(
+                        net_i, ly_i, rl_i, list(tail_pts_i) + list(tail_pts_j), tot_gap, bridged_different_islands=(hits_i[cov_i] != hits_j[cov_j])
+                    )
+                    raw_events.append(
                         {
-                            "code": "REFERENCE_PLANE_INTERRUPTION",
+                            "eventKind": ekind,
+                            "code": ecode,
+                            "severity": esev,
                             "net": net_i,
-                            "primitiveId": f"{pid_i}+{pid_j}",
+                            "primitiveIds": sorted({pid_i, pid_j}),
                             "layer": ly_i,
                             "referenceLayer": rl_i,
+                            "adjacency": sel_i["adjacency"],
+                            "confirmedAdjacentReference": sel_i["confirmedAdjacentReference"],
+                            "dielectricDistanceMm": sel_i["dielectricDistanceMm"],
+                            "selectionBasis": sel_i["selectionBasis"],
                             "startMm": {"xMm": _r4(span_a[0]), "yMm": _r4(span_a[1])},
                             "endMm": {"xMm": _r4(span_b[0]), "yMm": _r4(span_b[1])},
                             "gapLengthMm": _r4(tot_gap),
                             "vertexInGap": True,
-                            "message": (
-                                f"Signal '{net_i}' ({pid_i}+{pid_j}, {ly_i}) crosses '{rl_i}' GND split at shared vertex "
-                                f"({ei_pt[0]:.2f},{ei_pt[1]:.2f}) mm (span {tot_gap:.2f} mm)"
-                            ),
+                            "antipadViaIds": ap_ids,
+                            "antipadViaNets": ap_nets,
+                            "riskReason": ereason,
                         }
                     )
+
+    # ---- Merge spatially contiguous / segmented fragments of the SAME physical event! ----
+    # Guarantees Issue #28 & #29: splitting a trace into N segments over the same physical
+    # gap/antipad/unreferenced-span NEVER inflates event count or changes the stable eventId!
+    # Also upgrade a chain of [tail-uncovered -> fully-unreferenced middle segment -> tail-uncovered]
+    # into a single merged gap event when connected!
+    def _ev_endpoints(ev: Dict[str, Any]) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+        return (
+            (ev["startMm"]["xMm"], ev["startMm"]["yMm"]),
+            (ev["endMm"]["xMm"], ev["endMm"]["yMm"]),
+        )
+
+    def _ev_touch_or_close(a: Dict[str, Any], b: Dict[str, Any], tol: float = 0.25) -> bool:
+        a1, a2 = _ev_endpoints(a)
+        b1, b2 = _ev_endpoints(b)
+        if min(_dist(a1, b1), _dist(a1, b2), _dist(a2, b1), _dist(a2, b2)) <= tol:
+            return True
+        if min(
+            _point_to_segment(a1[0], a1[1], b1[0], b1[1], b2[0], b2[1])[0],
+            _point_to_segment(a2[0], a2[1], b1[0], b1[1], b2[0], b2[1])[0],
+            _point_to_segment(b1[0], b1[1], a1[0], a1[1], a2[0], a2[1])[0],
+            _point_to_segment(b2[0], b2[1], a1[0], a1[1], a2[0], a2[1])[0],
+        ) <= tol:
+            return True
+        return False
+
+    # First check if a `copper_break` (100%-unreferenced middle segment) connects on BOTH ends to
+    # covered segments on the same (net, layer, refLayer) -> it's part of a bridged slot crossing or antipad!
+    covered_tails_by_nlr: Dict[Tuple[str, str, str], List[Tuple[str, Tuple[float, float], Tuple[float, float], Optional[int], float, List[Tuple[float, float]]]]] = {}
+    for pid, net, ly, rl, sel, pts, hits in prim_meta:
+        if not any(h is not None for h in hits):
+            continue
+        if hits[0] is None:
+            cov = next(k for k, h in enumerate(hits) if h is not None)
+            bnd = _refine_gap_boundary(pts[cov], pts[cov - 1], rl, net) if cov > 0 else pts[cov]
+            tlen = sum(_dist(pts[k], pts[k + 1]) for k in range(0, max(0, cov - 1))) + (_dist(pts[cov - 1], bnd) if cov > 0 else 0.0)
+            covered_tails_by_nlr.setdefault((net, ly, rl), []).append((pid, pts[0], bnd, hits[cov], tlen, pts[:cov] + [bnd]))
+        if hits[-1] is None:
+            cov = len(hits) - 1 - next(k for k, h in enumerate(reversed(hits)) if h is not None)
+            bnd = _refine_gap_boundary(pts[cov], pts[cov + 1], rl, net) if cov + 1 < len(pts) else pts[cov]
+            tlen = (_dist(bnd, pts[cov + 1]) if cov + 1 < len(pts) else 0.0) + sum(_dist(pts[k], pts[k + 1]) for k in range(cov + 1, len(pts) - 1))
+            covered_tails_by_nlr.setdefault((net, ly, rl), []).append((pid, pts[-1], bnd, hits[cov], tlen, [bnd] + pts[cov + 1 :]))
+
+    # Cluster raw_events within each (net, layer, referenceLayer, eventKind)
+    merged_events: List[Dict[str, Any]] = []
+    # Keep track of whether copper_break clusters get promoted to bridged slot_crossing/antipad
+    # Group by (net, layer, referenceLayer, eventKind)
+    ev_groups: Dict[Tuple[str, str, str, str], List[Dict[str, Any]]] = {}
+    for ev in raw_events:
+        gkey = (ev["net"], ev["layer"], ev["referenceLayer"], ev["eventKind"])
+        ev_groups.setdefault(gkey, []).append(ev)
+
+    for (gnet, gly, grl, gkind), evlist in sorted(ev_groups.items()):
+        m = len(evlist)
+        parent_e = list(range(m))
+
+        def _find_e(x: int) -> int:
+            while parent_e[x] != x:
+                parent_e[x] = parent_e[parent_e[x]]
+                x = parent_e[x]
+            return x
+
+        for i in range(m):
+            for j in range(i + 1, m):
+                # Merge if endpoints touch/overlap OR if both are remote_reference_only on the same contiguous chain
+                if _ev_touch_or_close(evlist[i], evlist[j], tol=0.25):
+                    ri, rj = _find_e(i), _find_e(j)
+                    if ri != rj:
+                        parent_e[ri] = rj
+
+        clusters_e: Dict[int, List[Dict[str, Any]]] = {}
+        for i in range(m):
+            clusters_e.setdefault(_find_e(i), []).append(evlist[i])
+
+        for clist in clusters_e.values():
+            pts_ends: List[Tuple[float, float]] = []
+            prim_ids: Set[str] = set()
+            ap_ids: Set[str] = set()
+            ap_nets: Set[str] = set()
+            tot_gap = 0.0
+            for item in clist:
+                a, b = _ev_endpoints(item)
+                pts_ends.extend([a, b])
+                prim_ids.update(item.get("primitiveIds") or [])
+                ap_ids.update(item.get("antipadViaIds") or [])
+                ap_nets.update(item.get("antipadViaNets") or [])
+                tot_gap += float(item.get("gapLengthMm") or 0.0)
+
+            # Compute cluster graph vertices and open (degree-1) terminals so bent/jogged chains
+            # across slots or exterior runs preserve exact endpoints instead of picking a bend apex!
+            v_pts: List[Tuple[float, float]] = []
+            v_deg: List[int] = []
+            for item in clist:
+                for pt_ep in _ev_endpoints(item):
+                    found_vi = None
+                    for vi_i, vp in enumerate(v_pts):
+                        if _dist(vp, pt_ep) <= 0.08:
+                            found_vi = vi_i
+                            break
+                    if found_vi is None:
+                        v_pts.append(pt_ep)
+                        v_deg.append(1)
+                    else:
+                        v_deg[found_vi] += 1
+            term_pts = [v_pts[i] for i in range(len(v_pts)) if v_deg[i] == 1]
+            cand_eps = term_pts if len(term_pts) >= 2 else (v_pts or pts_ends)
+
+            best_pair = (cand_eps[0], cand_eps[-1])
+            best_d = -1.0
+            for pa in cand_eps:
+                for pb in cand_eps:
+                    d = _dist(pa, pb)
+                    if d > best_d:
+                        best_d = d
+                        best_pair = (pa, pb)
+            sp_a, sp_b = best_pair
+            if sp_b < sp_a:
+                sp_a, sp_b = sp_b, sp_a
+
+            # If this is a copper_break cluster whose ends touch covered tails on (gnet, gly, grl):
+            # - Two distinct tails touching two distinct cluster endpoints -> bridge & reclassify as slot_crossing / antipad!
+            # - Single tail touching a cluster endpoint -> extend span with tail length `tl[4]` to enforce exact
+            #   segmentation invariance (`tot_gap + tl[4] <= 5.0` skips short solid-pour edge exits; `> 5.0` emits copper_break)!
+            eff_kind = gkind
+            eff_code = clist[0]["code"]
+            eff_sev = clist[0]["severity"]
+            eff_reason = clist[0]["riskReason"]
+            is_exterior_tail = False
+            if gkind == "copper_break" and not any(bool(item.get("longExteriorUnreferenced")) for item in clist):
+                tails = covered_tails_by_nlr.get((gnet, gly, grl), [])
+                # Match tails against ALL cluster endpoints (preferring degree-1 terminals and minimum total distance!)
+                all_cluster_eps = term_pts + [vp for vp in v_pts if vp not in term_pts]
+                best_tail_pair: Optional[Tuple[Any, Any]] = None
+                best_tail_cost: Tuple[int, float] = (999, 1e9)
+                for ti_idx, ta in enumerate(tails):
+                    m_a = [
+                        (0 if ep in term_pts else 1, _dist(ta[1], ep), epi)
+                        for epi, ep in enumerate(all_cluster_eps)
+                        if _dist(ta[1], ep) <= 0.08
+                    ]
+                    if not m_a:
+                        continue
+                    for tj_idx, tb in enumerate(tails):
+                        if ti_idx == tj_idx or tb[0] == ta[0]:
+                            continue
+                        m_b = [
+                            (0 if ep in term_pts else 1, _dist(tb[1], ep), epi)
+                            for epi, ep in enumerate(all_cluster_eps)
+                            if _dist(tb[1], ep) <= 0.08
+                        ]
+                        if not m_b:
+                            continue
+                        for pa_pri, da_a, epi_a in m_a:
+                            for pb_pri, db_b, epi_b in m_b:
+                                if epi_a == epi_b and len(all_cluster_eps) > 1:
+                                    continue
+                                cost = (pa_pri + pb_pri, da_a + db_b)
+                                if cost < best_tail_cost:
+                                    best_tail_cost = cost
+                                    best_tail_pair = (ta, tb)
+                if best_tail_pair is not None:
+                    ta, tb = best_tail_pair
+                    sp_a, sp_b = ta[2], tb[2]
+                    if sp_b < sp_a:
+                        sp_a, sp_b = sp_b, sp_a
+                    tot_gap += ta[4] + tb[4]
+                    prim_ids.update([ta[0], tb[0]])
+                    sample_bridge = [sp_a, ((sp_a[0] + sp_b[0]) * 0.5, (sp_a[1] + sp_b[1]) * 0.5), sp_b]
+                    eff_kind, eff_code, eff_sev, ap_i2, ap_n2, eff_reason = _classify_gap_span(
+                        gnet, gly, grl, sample_bridge, tot_gap, bridged_different_islands=(ta[3] != tb[3])
+                    )
+                    ap_ids.update(ap_i2)
+                    ap_nets.update(ap_n2)
+                else:
+                    # Single-tail attachment (exterior run exiting a solid pour edge)
+                    best_single: Optional[Tuple[Any, int]] = None
+                    best_s_cost: Tuple[int, float] = (999, 1e9)
+                    for tl in tails:
+                        for epi, ep in enumerate(all_cluster_eps):
+                            d_ep = _dist(tl[1], ep)
+                            if d_ep <= 0.08:
+                                sc = (0 if ep in term_pts else 1, d_ep)
+                                if sc < best_s_cost:
+                                    best_s_cost = sc
+                                    best_single = (tl, epi)
+                    if best_single is not None:
+                        tl, matched_epi = best_single
+                        tot_gap += tl[4]
+                        prim_ids.add(tl[0])
+                        other_eps = [ep for idx_ep, ep in enumerate(all_cluster_eps) if idx_ep != matched_epi]
+                        far_end = max(other_eps, key=lambda ep: _dist(tl[2], ep)) if other_eps else sp_b
+                        sp_a, sp_b = tl[2], far_end
+                        if sp_b < sp_a:
+                            sp_a, sp_b = sp_b, sp_a
+                        if tot_gap <= 5.0:
+                            is_exterior_tail = True
+
+            if is_exterior_tail:
+                continue
+
+            mid_xy = ((sp_a[0] + sp_b[0]) * 0.5, (sp_a[1] + sp_b[1]) * 0.5)
+            ev_id = _stable_return_event_id(gnet, gly, grl, eff_kind, mid_xy)
+            merged_events.append(
+                {
+                    "eventId": ev_id,
+                    "eventKind": eff_kind,
+                    "code": eff_code,
+                    "severity": eff_sev,
+                    "net": gnet,
+                    "primitiveId": "+".join(sorted(prim_ids)),
+                    "primitiveIds": sorted(prim_ids),
+                    "layer": gly,
+                    "referenceLayer": grl,
+                    "adjacency": clist[0]["adjacency"],
+                    "confirmedAdjacentReference": clist[0]["confirmedAdjacentReference"],
+                    "dielectricDistanceMm": clist[0]["dielectricDistanceMm"],
+                    "selectionBasis": clist[0]["selectionBasis"],
+                    "coordsMm": {"xMm": _r4(mid_xy[0]), "yMm": _r4(mid_xy[1])},
+                    "startMm": {"xMm": _r4(sp_a[0]), "yMm": _r4(sp_a[1])},
+                    "endMm": {"xMm": _r4(sp_b[0]), "yMm": _r4(sp_b[1])},
+                    "gapLengthMm": _r4(tot_gap),
+                    "antipadViaIds": sorted(ap_ids),
+                    "antipadViaNets": sorted(ap_nets),
+                    "vertexInGap": any(bool(item.get("vertexInGap")) for item in clist),
+                    "unreferencedFullSegment": any(bool(item.get("unreferencedFullSegment")) for item in clist),
+                    "riskReason": eff_reason,
+                    "message": (
+                        f"[{eff_kind}] Signal '{gnet}' ({gly} -> ref '{grl}') from "
+                        f"({sp_a[0]:.2f},{sp_a[1]:.2f}) to ({sp_b[0]:.2f},{sp_b[1]:.2f}) mm "
+                        f"(span {tot_gap:.2f} mm): {eff_reason}"
+                    ),
+                }
+            )
+
+    # Deduplicate by eventId deterministically
+    uniq_ev: Dict[str, Dict[str, Any]] = {}
+    for ev in merged_events:
+        if ev["eventId"] not in uniq_ev or ev["gapLengthMm"] > uniq_ev[ev["eventId"]]["gapLengthMm"]:
+            uniq_ev[ev["eventId"]] = ev
+    return_path_events = sorted(uniq_ev.values(), key=lambda e: (e["net"], e["layer"], e["eventKind"], e["eventId"]))
+
+    # Separate informational same-net via exits from actionable return-path interruptions!
+    same_net_via_exits = [e for e in return_path_events if e["eventKind"] == "same_net_via_exit"]
+    reference_interruptions = [e for e in return_path_events if e["eventKind"] != "same_net_via_exit"]
 
     # 5) Layer-change return-path audit at every signal via
     layer_change_audits: List[Dict[str, Any]] = []
@@ -770,7 +1494,9 @@ def analyze_return_path(
     if len(stack_copper) < 2:
         stack_copper = ["top", "bottom"]
 
-    def _adjacent_ref_net(sig_layer: str, pt: Tuple[float, float], sig_net: str) -> Tuple[Optional[str], Optional[str]]:
+    def _adjacent_ref_net(
+        sig_layer: str, pt: Tuple[float, float], sig_net: str, via_outer_mm: Optional[float] = None
+    ) -> Tuple[Optional[str], Optional[str]]:
         if sig_layer in stack_copper:
             idx = stack_copper.index(sig_layer)
             cands = []
@@ -784,6 +1510,22 @@ def analyze_return_path(
             rnet = _ref_net_at(pt, rl, sig_net)
             if rnet:
                 return rl, rnet
+            # If rebuilt filledCopper has an actual cut-out anti-pad hole at via center, probe concentric rings
+            # outside the via's anti-pad radius to identify the surrounding plane net!
+            base_probe = (float(via_outer_mm or 0.5) * 0.5) + antipad_clearance_mm
+            for extra_r in (0.15, 0.45):
+                r_probe = base_probe + extra_r
+                ring_votes: Dict[str, int] = {}
+                for k in range(8):
+                    ang = (math.pi / 4.0) * k
+                    rpt = (pt[0] + r_probe * math.cos(ang), pt[1] + r_probe * math.sin(ang))
+                    rn = _ref_net_at(rpt, rl, sig_net)
+                    if rn:
+                        ring_votes[rn] = ring_votes.get(rn, 0) + 1
+                if ring_votes:
+                    top_net, top_cnt = max(ring_votes.items(), key=lambda kv: (kv[1], kv[0]))
+                    if top_cnt >= 4:
+                        return rl, top_net
         return None, None
 
     for vi in vias:
@@ -796,8 +1538,9 @@ def analyze_return_path(
         l_start, l_end = vi["startLayer"], vi["endLayer"]
         if l_start == l_end:
             continue
-        rl1, rnet1 = _adjacent_ref_net(l_start, vpt, vnet)
-        rl2, rnet2 = _adjacent_ref_net(l_end, vpt, vnet)
+        v_outer = vi.get("outerMm") or vi.get("drillMm")
+        rl1, rnet1 = _adjacent_ref_net(l_start, vpt, vnet, v_outer)
+        rl2, rnet2 = _adjacent_ref_net(l_end, vpt, vnet, v_outer)
 
         if rnet1 and rnet2 and rnet1 != rnet2:
             layer_change_audits.append(
@@ -931,7 +1674,7 @@ def analyze_return_path(
                 gnet = p_cg.get("net") or ""
                 direct_fill = any(
                     fc["id"] in connected_fills_ids and fc["layer"] in (p_cg.get("layers") or [])
-                    and fc.get("net") == gnet and _point_in_polygon(cg_pt, fill_polys[fc["id"]], tol=0.05)
+                    and fc.get("net") == gnet and _point_in_fill(cg_pt, fill_polys[fc["id"]], fill_holes_by_id.get(fc["id"]), tol=0.05)
                     for fc in filled
                 )
                 if direct_fill:
@@ -950,7 +1693,7 @@ def analyze_return_path(
                             nly = nd["layer"]
                             for fc in filled:
                                 if fc["id"] in connected_fills_ids and fc["layer"] == nly and fc.get("net") == gnet:
-                                    if _point_in_polygon(npt, fill_polys[fc["id"]], tol=0.05):
+                                    if _point_in_fill(npt, fill_polys[fc["id"]], fill_holes_by_id.get(fc["id"]), tol=0.05):
                                         goal_info[nid] = f"routed_to_connected_gnd_plane:{fc['id']}"
                                         break
                             if nid not in goal_info:
@@ -1008,6 +1751,11 @@ def analyze_return_path(
         "unconnectedStitchingViaCount": len(unconnected_stitching_vias),
         "antipadBreakCount": len(antipad_breaks),
         "referenceInterruptionCount": len(reference_interruptions),
+        "sameNetViaExitCount": len(same_net_via_exits),
+        "adjacentAntipadCount": sum(1 for e in reference_interruptions if e["eventKind"] == "adjacent_antipad"),
+        "copperBreakCount": sum(1 for e in reference_interruptions if e["eventKind"] == "copper_break"),
+        "slotCrossingCount": sum(1 for e in reference_interruptions if e["eventKind"] == "slot_crossing"),
+        "remoteReferenceCount": sum(1 for e in reference_interruptions if e["eventKind"] == "remote_reference_only"),
         "layerChangeReturnIssueCount": len(blocking_layer_changes),
         "layerChangeAdvisoryCount": len(layer_change_audits) - len(blocking_layer_changes),
         "rewardsRawViaCount": False,
@@ -1025,12 +1773,15 @@ def analyze_return_path(
         "verified": True,
         "schemaVersion": RETURN_PATH_SCHEMA_VERSION,
         "contentDigest": snap["contentDigest"],
+        "referenceLayerSelections": reference_layer_selections,
         "summary": summary,
         "floatingIslands": floating_islands,
         "narrowBridges": narrow_bridges,
         "unconnectedStitchingVias": unconnected_stitching_vias,
         "antipadBreaks": antipad_breaks,
         "referenceInterruptions": reference_interruptions,
+        "sameNetViaExits": same_net_via_exits,
+        "returnPathEvents": return_path_events,
         "layerChangeAudits": layer_change_audits,
         "decouplingLoops": decoupling_loops,
     }

@@ -84,9 +84,10 @@ Never declare a PCB "done" until all 4 gates pass:
        - `centerMode`: `"component_origin"` | `"pad_bbox_center"` | `"body_bbox_center"` | `"mid"` (align with CPL center definition!)
        - `bottomMirrorConvention`: `"none"` | `"mirror_180"` | `"negate"`
        - `components[]`: `{ designator, footprint, layer, x, y, rotation, mountType ("smd"|"tht"|"mixed"|"mechanical"), dnp?, polaritySensitive?, symmetricModulo?, zeroAngleOffsetDeg?, pads: [{ pad, net, type ("smd"|"tht"|"npth"|"mech") }] }`
-     - Run deterministic audits:
+     - Run deterministic audits (including DRC-independent SMT Via-in-Pad `#34` and Gerber/Excellon physical-hole dedup `#36`):
      ```bash
      python3 "<skill-dir>/scripts/audit_artifacts.py" gerber "<gerber.zip>" --layers 4 --smt --text
+     python3 "<skill-dir>/scripts/audit_artifacts.py" via-in-pad "<tmp/pcb_snapshot.json>" --text
      python3 "<skill-dir>/scripts/audit_artifacts.py" pcb-audit \
        --pcb-ref "<tmp/pcb_baseline.json>" --netlist "<tmp/netlist.json>" --cpl "<cpl.csv>" \
        --allow-symmetric-180 --text
@@ -95,6 +96,8 @@ Never declare a PCB "done" until all 4 gates pass:
        --pcb-ref "<tmp/pcb_baseline.json>" --allow-symmetric-180 --text
      python3 "<skill-dir>/scripts/audit_artifacts.py" manifest "<release-dir>" --out "<release-dir>/release_manifest.json"
      ```
+     - **DRC-Independent SMT Via-in-Pad (`via-in-pad`, `#34`)**: Checks exact rotated rectangle/round/oval/polygon SMT pads on surface layers (`DRILL_IN_SMT_PAD` vs `VIA_RING_OVERLAPS_SMT_PAD`), catches newly added same-net pad vias even when external same-net vias exist, honors confirmed filled & capped VIP (IPC-4761 Type VII) or thermal-pad exemptions while flagging unknown fab process for review, and enforces `autoDeleteForbidden: true`.
+     - **Excellon Physical-Hole Dedup (`gerber`, `#36`)**: Parses read-only Excellon units (`METRIC`/`INCH`), zero suppression (`LZ`/`TZ`/decimal/`FILE_FORMAT`), tool diameters, `PTH`/`NPTH`, layer spans, and `G85` slots. Separates total drill records from deduplicated unique physical holes, detects `Drill_PTH_Through_Via` subset containment inside `Drill_PTH_Through`, refuses to merge diameter/plating/layer-span conflicts, prompts CAM review on ambiguous formats, and enforces `autoDeleteForbidden: true`.
      - Pass `--offset-config <offsets.json>` (`{"byDesignator": {...}, "byFootprint": {...}}`) when known footprint-to-SMT vendor zero-angle offsets exist. Without `--pcb-ref`, report `orientationVerification: unverified_no_pcb_baseline` explicitly.
   4. **Multimodal Visual QA**: Export high-res Top/Bottom/Silkscreen 2D + 3D images (saved via `saveFileToFileSystem`) and inspect them visually for clipped silkscreen, reversed connectors, crowded pads, or mechanical collisions.
   5. **SMT Rotation Watchlist**: Automated PCB↔CPL matching proves export consistency, **NOT** SMT factory library zero-angle alignment. Always list polarized/multi-pin parts (`manualAssemblyCheckRequired`) for mandatory human confirmation in the JLCPCB / 嘉立创 **3D SMT assembly preview** before paying.

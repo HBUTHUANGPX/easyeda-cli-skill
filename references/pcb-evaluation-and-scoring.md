@@ -110,7 +110,18 @@ python3 "<skill-dir>/scripts/audit_artifacts.py" pcb-compare \
 
 ---
 
-## 5. Offline Benchmark & Regression Suite (Issue `#21`)
+## 5. Phase-3 Precision Upgrades (`#25`–`#30`)
+
+- **Unified Net-Role Table (`scripts/pcb_eval/net_roles.py`, `#25`)**: Shared by `routing-strategy` and `pcb-score`. Resolves roles strictly by precedence `explicit_declaration > constraint > topology > name_heuristic > unknown`. Prevents `BOOT0` pull-down nets from being misclassified as `power_switching_loop` (requires actual DC-DC/gate-driver bootstrap topology), blocks evidence-insufficient `unknown` nets from `autorouteAllowedNets`, ensures alias invariance (`CANH` == `CAN_H`, `SCK1` == `SPI_SCK1`), and unions role-critical + constrained nets in `scoring.py`.
+- **Series-Resistor Logical Signal Chains (`scripts/pcb_eval/signal_chains.py`, `#26`)**: Traces directed logical paths across 2-pin series resistors (e.g., `MCU -> CK2A -> R7(33 Ω) -> SCK2 -> IMU`) while preserving physical net boundaries, separating planar copper from component pad-to-pad span, deduplicating shared trunks across multi-receiver fanout (`SYNC -> R10/R11 -> FS1/FS2`), stopping at DNP resistors, never auto-traversing shunt/cap/active parts, and locking/scoring whole chains without double-counting.
+- **Differential-Pair Trunk vs Stub Separation (`scripts/pcb_eval/diff_pairs.py`, `#27`)**: Separates main `source -> sink` trunk from termination (`R*`), TVS/ESD, and DNP stubs (DNP still leaves physical copper stub), traverses confirmed 4-pin series CMCs, reports uncoupled length / max spacing / asymmetric layer changes / reference layers, and **forbids auto length-tuning or controlled-impedance claims** when protocol skew budgets or full stackup dielectric specs are missing.
+- **Unified 4-Layer Reference-Layer & Return-Path Semantics (`scripts/pcb_eval/return_path.py`, `#28`)**: Single source (`resolve_signal_reference_layer`) shared by `return-path-audit`, `trace-audit`, and `pcb-score`. Never labels a remote non-adjacent layer (e.g. L4 referencing L2 across 1.074 mm core when L3 has no plane) as a confirmed adjacent reference; classifies interruptions into `same_net_via_exit`, `adjacent_antipad`, `copper_break`, `slot_crossing`, and `remote_reference_only` with segmentation-invariant merging and shared `eventId`.
+- **Non-Saturating Decay Curves & Legacy Replay (`#29`)**: `pcb-score` defaults to `ruleVersion = "builtin-2.0"` (`rational_decay_v2`), preserving monotonic discrimination across severe→minor counts (e.g., 35 → 10 → 3 → 0) normalized by effective routed net count while surfacing marginal deductions and saturation status. Pass `--rule-version builtin-1.0` for legacy v1 linear curve replay. Hard gates still block unconditionally.
+- **Geometric Comparability vs Engineering Release Eligibility (`#30`)**: Separates `geometricComparability` from `engineeringReleaseEligible` / `engineeringReleaseStatus`, models 4-state applicability (`undeclared`, `required_missing_evidence`, `explicitly_not_applicable`, `waived`), supports `--board-profile` required-evidence gating, outputs 3 side-by-side coverage ratios (`geometricCompleteness`, `scoredWeightCoverage`, `engineeringRuleVerification`), and warns when a 4-layer board runs under `default_2layer_v1`.
+
+---
+
+## 6. Offline Benchmark & Regression Suite (Issue `#21`)
 
 Run the deterministic stdlib-only offline regression suite (includes the regenerable sanitized **555 breathing-LED** 20-component / 64-pad / 14-net benchmark, isolated geometry tests, 6 paired fault injections, and 4 legal counterexamples):
 

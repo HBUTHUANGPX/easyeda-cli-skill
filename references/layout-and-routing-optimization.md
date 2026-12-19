@@ -1,6 +1,6 @@
 # Smart Layout, Critical Routing Strategy, Copper Return-Path, PDN, Trace Optimization & PCB Review
 
-> **Scope**: Issues `#12`, `#13`, `#14`, `#15`, `#16`, `#17`, `#18`, `#19`, `#20`. All tools run **strictly read-only / dry-run by default** using Python 3.8+ stdlib only (zero third-party packages). Never overwrite confirmed user designs or call order APIs automatically.
+> **Scope**: Issues `#12`–`#20` and `#31`–`#33`. All tools run **strictly read-only / dry-run by default** using Python 3.8+ stdlib only (zero third-party packages). Never overwrite confirmed user designs or call order APIs automatically.
 
 ---
 
@@ -69,10 +69,28 @@ python3 "<skill-dir>/scripts/audit_artifacts.py" trace-optimize "<snap.json>" --
 ```
 
 ## 9. Unified PCB Review Report & Revision Comparison (`pcb-review`, `#20`)
-- Read-only review merging snapshot, constraints, trace-graph, return-path, PDN, assembly, scoring, and optional production audit into JSON, Markdown, and offline annotated SVG; separates `actual_error`, `heuristic_risk`, `manual_review`, and `coverageGaps` (never equating unverified modules to 0 issues).
-- `--compare <revA_review.json>` checks origin/unit/stage/ruleVersion parity and classifies findings into `added`, `resolved`, `unchanged`, and `evidence_lost` (**never marks a finding `resolved` if the new revision omitted a copper layer or lost module coverage**).
+- Read-only review merging snapshot, constraints, trace-graph, return-path, PDN, assembly, sensor layout, via-in-pad, scoring, and optional production audit into JSON, Markdown, and offline annotated SVG; separates `actual_error`, `heuristic_risk`, `manual_review`, and `coverageGaps` (never equating unverified modules to 0 issues).
+- `--compare <revA_review.json>` checks origin/unit/stage/ruleVersion parity and classifies findings into `added`, `resolved`, `unchanged`, and `evidence_lost` (**never marks a finding `resolved` if the new revision omitted a copper layer or lost module coverage**), plus surfaces IMU movement (`FIRMWARE_CALIBRATION_RECHECK_REQUIRED`) and magnetometer BOM/material swap (`SENSOR_MATERIAL_CHANGE_REVIEW_REQUIRED`) alerts (`#33`).
 ```bash
 python3 "<skill-dir>/scripts/audit_artifacts.py" pcb-review "<snap_b.json>" --constraints "<c.json>" \
   --revision revB --out-json "<tmp/revB.json>" --out-md "<tmp/revB.md>" --out-svg "<tmp/revB.svg>" \
   --compare "<tmp/revA.json>" --compare-svg "<tmp/diff_AB.svg>" --text
+```
+
+## 10. CP4 Blockage-Feedback Local Co-Optimization (`layout-explore --cp4-feedback`, `#31`)
+- Feeds CP4 trial-routing congestion/detour findings back into local passive refinement: automatically identifies movable series/decoupling passives (`R*`, coupled `C*`), bounds a local reroute window, and protects unrelated areas via per-net geometry digests.
+- Evaluates 4 controlled variants (`baseline`, `move_resistors_only`, `move_resistors_and_caps`, `reroute_only`) under a fixed seed with multi-domain non-regression tracking (target signals, I²C, decoupling, return path) and explicit `regressions` reporting. Falls back to advisory-only (`mode: "advisory_only_no_router"`) when no isolated-copy trial router is configured.
+
+## 11. Multi-Supply-Pin Decoupling Pairing (`decoupling-audit`, `#32`)
+- Models every active IC supply pin (`VDD`, `VDDIO`, `AVDD`, `VDDA`, etc.) explicitly: reports `requiredPowerPinCount`, `confirmedPairCount`, `unpairedPins`, `ambiguousItems`, and `conflicts`.
+- Separates bulk capacitors (`>= 4.7 µF` / shared rail bulk) from local IC decoupling caps, requires explicit authorization before sharing one cap across two supply pins, flags CP4 `NEAR_PAD_LONG_COPPER_DETOUR` and `CAP_GND_OPEN_OR_FLOATING`, and blocks full 20/20 placement score when supply pins remain unpaired. Heuristic distances remain strictly advisory.
+```bash
+python3 "<skill-dir>/scripts/audit_artifacts.py" decoupling-audit "<snap.json>" --constraints "<c.json>" --text
+```
+
+## 12. Dual-IMU Lever Arm & Magnetometer Non-Magnetic Layout Audit (`sensor-audit`, `#33`)
+- Computes dual-IMU baseline vector, `effectiveSensingCenterMm` (`package_center_estimate` vs datasheet offset), relative rotation matrix, exact 3D centripetal acceleration difference $\omega \times (\omega \times r)$, and tangential acceleration $\alpha \times r$ separately (gracefully skipping kinematics when motion envelope is omitted).
+- Audits magnetometer (e.g., BMM350) CRST cap / non-magnetic material / pulse current capability, fastener material/distance, and nearby high-current paths — marking missing BOM/material fields as `unverified` (never assuming non-magnetic). Explicitly disclaims that static geometry never certifies magnetic accuracy, vibration rating, or temperature drift.
+```bash
+python3 "<skill-dir>/scripts/audit_artifacts.py" sensor-audit "<snap.json>" --specs "<sensor_specs.json>" --text
 ```

@@ -499,6 +499,7 @@ class TestWaveARoutingPdnOpt(unittest.TestCase):
                 {"id": "s2b", "net": "SIG2", "layer": "top", "x1": 25, "y1": 10, "x2": 15, "y2": 15, "width": 0.25},
             ],
         )
+        s17_short["netRoles"] = {"SIG1": "general_low_speed", "SIG2": "general_low_speed"}
         opt_short = apply_trace_optimizations(s17_short, authorized_copy=True)
         # At most ONE of the two crossing shortcuts can be accepted so zero dead short is created!
         self.assertLessEqual(opt_short["proposalCount"], 1)
@@ -515,6 +516,7 @@ class TestWaveARoutingPdnOpt(unittest.TestCase):
                 {"id": "t_lf", "net": "SIG1", "layer": "top", "x1": 10, "y1": 15, "x2": 2, "y2": 15, "width": 0.25},
             ],
         )
+        s17_acute["netRoles"] = {"SIG1": "general_low_speed"}
         pl_ac = plan_trace_optimizations(s17_acute)
         self.assertEqual(pl_ac["proposalCount"], 0)
         self.assertTrue(any(r["rejectionReason"] == "CREATES_ACUTE_ANGLE" for r in pl_ac["rejectedCandidates"]))
@@ -536,6 +538,7 @@ class TestWaveARoutingPdnOpt(unittest.TestCase):
                 {"id": "tap", "net": "SIG1", "layer": "top", "x1": 12, "y1": 10, "x2": 12, "y2": 20, "width": 0.25},
             ],
         )
+        s17_midtap["netRoles"] = {"SIG1": "general_low_speed"}
         pl_tap = plan_trace_optimizations(s17_midtap)
         # m1 has mid-segment tap at (12,10) so m1 MUST NOT be removed!
         self.assertTrue(all("m1" not in p["removeTrackIds"] for p in pl_tap["proposals"]))

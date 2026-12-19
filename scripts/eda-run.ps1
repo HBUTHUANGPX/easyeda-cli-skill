@@ -131,11 +131,163 @@ function Test-JsonEnvelopeOk([string]$Text, [bool]$CheckNestedValueOk) {
     return $true
 }
 
+function Resolve-PhysicalPath([string]$RawPath) {
+    # Recursively resolve EVERY ancestor symlink/junction AND file/dangling symlink (PowerShell 5.1+, max 40 hops)
+    $work = [System.IO.Path]::GetFullPath($RawPath)
+    for ($hop = 0; $hop -lt 40; $hop++) {
+        $root = [System.IO.Path]::GetPathRoot($work)
+        $rel = $work.Substring($root.Length)
+        $segs = @($rel.Split(@('\', '/'), [System.StringSplitOptions]::RemoveEmptyEntries))
+        $cur = $root.TrimEnd('\', '/')
+        if ($root -match '^[A-Za-z]:\\?$') { $cur = $root.TrimEnd('\') + '\' }
+        elseif ($root -eq '/' -or $root -eq '\') { $cur = $root }
+        $foundLink = $false
+        for ($i = 0; $i -lt $segs.Count; $i++) {
+            $nextCur = if ($cur.EndsWith('\') -or $cur.EndsWith('/')) { $cur + $segs[$i] } else { Join-Path $cur $segs[$i] }
+            try {
+                $item = Get-Item -LiteralPath $nextCur -Force -ErrorAction SilentlyContinue
+                if ($null -ne $item -and $item.LinkType -and $item.Target) {
+                    $t = @($item.Target)[0]
+                    if (-not [System.IO.Path]::IsPathRooted($t)) {
+                        $t = Join-Path (Split-Path -Parent $nextCur) $t
+                    }
+                    $tailSegs = if ($i + 1 -lt $segs.Count) { $segs[($i + 1)..($segs.Count - 1)] } else { @() }
+                    $joined = $t
+                    foreach ($ts in $tailSegs) { $joined = Join-Path $joined $ts }
+                    $work = [System.IO.Path]::GetFullPath($joined)
+                    $foundLink = $true
+                    break
+                }
+            } catch { }
+            $cur = $nextCur
+        }
+        if (-not $foundLink) { break }
+    }
+    return $work
+}
+
+function Test-RepeatedRootPath([string]$PathStr) {
+    $norm = $PathStr.Replace('\', '/')
+    $parts = @($norm.Split('/') | Where-Object { $_ -ne '' })
+    for ($i = 1; $i -lt $parts.Count; $i++) {
+        if ($parts[$i] -match '^[A-Za-z]:$') { return $true }
+    }
+    $low = @($parts | ForEach-Object { $_.ToLowerInvariant() })
+    $roots = @('users', 'home', 'var', 'tmp', 'private', 'opt', 'projects', 'work', 'documents')
+    foreach ($seg in @(2, 3)) {
+        for ($i = 0; $i -le ($low.Count - $seg - 1); $i++) {
+            if ($roots -contains $low[$i]) {
+                for ($j = $i + $seg; $j -le ($low.Count - $seg); $j++) {
+                    $match = $true
+                    for ($k = 0; $k -lt $seg; $k++) {
+                        if ($low[$i + $k] -ne $low[$j + $k]) { $match = $false; break }
+                    }
+                    if ($match) { return $true }
+                }
+            }
+        }
+    }
+    return $false
+}
+
+function Assert-SafeOpenProjectPath([string]$RawPath) {
+    if ([string]::IsNullOrWhiteSpace($RawPath)) {
+        $err = [ordered]@{
+            ok = $false; code = 'EMPTY_PROJECT_PATH'; rawPath = $RawPath; resolvedPath = $null
+            reason = 'Project open path must not be empty (#35)'
+        } | ConvertTo-Json -Compress
+        [Console]::Error.WriteLine($err)
+        exit 2
+    }
+    $norm = $RawPath.Replace('\', '/')
+    $resolved = Resolve-PhysicalPath $RawPath
+    if (("/$norm/") -match '/\.\./') {
+        $err = [ordered]@{
+            ok = $false; code = 'RELATIVE_PARENT_SEGMENT_BLOCKED'; rawPath = $RawPath; resolvedPath = $resolved
+            reason = 'Project open path contains .. traversal segment; use canonical absolute path (#35)'
+        } | ConvertTo-Json -Compress
+        [Console]::Error.WriteLine($err)
+        exit 2
+    }
+    if ((Test-RepeatedRootPath $RawPath) -or (Test-RepeatedRootPath $resolved)) {
+        $err = [ordered]@{
+            ok = $false; code = 'REPEATED_ROOT_PATH_DETECTED'; rawPath = $RawPath; resolvedPath = $resolved
+            reason = 'Project open path contains repeated root path segments (#35)'
+        } | ConvertTo-Json -Compress
+        [Console]::Error.WriteLine($err)
+        exit 2
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:EASYEDA_ALLOWED_ROOTS)) {
+        $rawRoots = $env:EASYEDA_ALLOWED_ROOTS
+        # Never split Windows drive letters (e.g. C:\Projects) on ':'!
+        if ($rawRoots.Contains(';') -or ($rawRoots -match '(^|[;,])[A-Za-z]:[/\\]')) {
+            $allowed = $rawRoots.Split(';') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+        } else {
+            $allowed = $rawRoots.Split(':') | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+        }
+        $resNorm = $resolved.Replace('\', '/').TrimEnd('/')
+        $okRoot = $false
+        foreach ($r in $allowed) {
+            $rNorm = (Resolve-PhysicalPath $r).Replace('\', '/').TrimEnd('/')
+            if ($resNorm.Equals($rNorm, [System.StringComparison]::OrdinalIgnoreCase) -or
+                $resNorm.StartsWith(($rNorm + '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
+                $okRoot = $true; break
+            }
+        }
+        if (-not $okRoot) {
+            $err = [ordered]@{
+                ok = $false; code = 'OUTSIDE_ALLOWED_ROOTS'; rawPath = $RawPath; resolvedPath = $resolved
+                allowedRoots = $env:EASYEDA_ALLOWED_ROOTS
+                reason = 'Resolved project path escapes EASYEDA_ALLOWED_ROOTS (#35)'
+            } | ConvertTo-Json -Compress
+            [Console]::Error.WriteLine($err)
+            exit 2
+        }
+    }
+}
+
+function Assert-SafeExecOpenArgs([string[]]$Arguments) {
+    $isOpen = $false
+    $cmdPos = 0
+    $firstCmd = ''
+    $expectPath = $false
+    $skipVal = $false
+    $afterDd = $false
+    $nonPathValFlags = @('--timeout', '--session', '--edition', '--mode', '--format', '--output', '--cwd', '--log-level', '--search', '--class-name', '--method-name')
+    foreach ($a in $Arguments) {
+        if (-not $isOpen) {
+            if ($skipVal) { $skipVal = $false; continue }
+            if ($nonPathValFlags -contains $a) { $skipVal = $true; continue }
+            if ($a.StartsWith('-')) { continue }
+            $cmdPos++
+            if ($cmdPos -eq 1) {
+                $firstCmd = $a
+                if ($a -eq 'open') { $isOpen = $true }
+            } elseif ($cmdPos -eq 2 -and $firstCmd -eq 'project' -and $a -eq 'open') {
+                $isOpen = $true
+            } else {
+                return
+            }
+            continue
+        }
+        if ($expectPath) { Assert-SafeOpenProjectPath $a; $expectPath = $false; continue }
+        if ($skipVal) { $skipVal = $false; continue }
+        if ($afterDd) { Assert-SafeOpenProjectPath $a; continue }
+        if ($a -eq '--') { $afterDd = $true }
+        elseif ($a -in @('-f', '--file', '--project', '--path')) { $expectPath = $true }
+        elseif ($a -match '^(?:-f|--file|--project|--path)=(.*)$') { Assert-SafeOpenProjectPath $Matches[1] }
+        elseif ($nonPathValFlags -contains $a) { $skipVal = $true }
+        elseif (-not $a.StartsWith('-')) { Assert-SafeOpenProjectPath $a }
+    }
+    if ($expectPath) { Assert-SafeOpenProjectPath '' }
+}
+
 $cliExe = Resolve-CliExe
 
 switch ($Subcommand) {
     'exec' {
         if ($CliArgs.Count -eq 0) { Write-Error 'exec requires -CliArgs'; exit 2 }
+        Assert-SafeExecOpenArgs $CliArgs
         $r = Invoke-RawCli -Exe $cliExe -Arguments $CliArgs
         if ($r.StdOut) { Write-Output $r.StdOut.TrimEnd("`r", "`n") }
         if ($r.StdErr) { [Console]::Error.WriteLine($r.StdErr.TrimEnd("`r", "`n")) }

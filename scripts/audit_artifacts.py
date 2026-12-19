@@ -29,6 +29,10 @@ Subcommands:
   pcb-review           Read-only unified review (JSON/Markdown/SVG) & anti-gaming revision-to-revision diff
   template-check       Validate reusable circuit templates & isolated-namespace instantiation with review triggers
   spice-report         Optional SPICE op/transient/sweep waveform verifier (never substitutes analytical formulas)
+  via-in-pad           DRC-independent SMT via-in-pad drill/ring audit & fab process exemption check (#34)
+  sensor-audit         Dual-IMU lever-arm kinematics & magnetometer CRST/material audit (#33)
+  decoupling-audit     Multi-supply-pin decoupling capacitor pairing & CP3/CP4 return audit (#32)
+  project-audit        Project open-path guard, post-save .eprj3 persistence & reopen stackup check (#35)
 """
 
 from __future__ import annotations
@@ -51,16 +55,27 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from pcb_eval import (  # noqa: E402
+    analyze_cp4_blockage_feedback,
+    analyze_decoupling_pairing,
+    analyze_differential_pairs,
     analyze_layout_partitions,
     analyze_power_pdn,
     analyze_return_path,
+    analyze_signal_chains,
     analyze_spice_simulation,
     analyze_traces,
     apply_trace_optimizations,
+    audit_excellon_files,
     audit_mechanical_assembly,
+    audit_project_persistence,
+    audit_sensor_layout,
+    audit_via_in_pad,
     build_routing_strategy,
+    classify_pcb_nets,
+    co_optimize_from_cp4_feedback,
     compare_pcb_candidates,
     compare_pcb_revisions,
+    compare_sensor_revisions,
     explore_layout_candidates,
     format_compare_text,
     format_score_text,
@@ -72,8 +87,10 @@ from pcb_eval import (  # noqa: E402
     plan_trace_optimizations,
     score_pcb,
     validate_constraints,
+    validate_open_project_path,
     validate_snapshot,
     validate_template,
+    verify_reopen_consistency,
 )
 
 MAX_ZIP_MEMBER_BYTES = 64 * 1024 * 1024  # 64 MiB safety cap against zip bombs
@@ -785,8 +802,10 @@ def _classify_gerber_member(name: str, head_text: str) -> Optional[str]:
             return f"inner_copper_{int(m_ff_in.group(1)) - 1}"
     for key, name_pats, ff_pats in LAYER_RULES:
         if any(re.search(p, low) for p in name_pats):
-            if key == "drill" and low.endswith(".txt") and "drill" not in low and "M48" not in head_text:
-                continue
+            if key == "drill" and low.endswith(".txt"):
+                has_excellon_hdr = ("M48" in head_text) or bool(re.search(r"(?m)^\s*T\d+C[0-9.]", head_text))
+                if not has_excellon_hdr:
+                    continue
             return key
         if ff and any(re.search(p, ff) for p in ff_pats):
             return key
@@ -873,6 +892,7 @@ def _inspect_gerber(path: Path, layers: int, smt: bool) -> Dict[str, Any]:
     empty_files: List[str] = []
     outline_bbox: Optional[Dict[str, float]] = None
     drill_hits = 0
+    drill_files_raw: List[Tuple[str, str]] = []
 
     for name, (sz, content) in members.items():
         if sz == 0:
@@ -884,6 +904,9 @@ def _inspect_gerber(path: Path, layers: int, smt: bool) -> Dict[str, Any]:
                 outline_bbox = _parse_gerber_bbox_mm(content)
             if cls == "drill":
                 drill_hits += len(re.findall(r"(?m)^X[+-]?[\d.]+Y[+-]?[\d.]+", content))
+                drill_files_raw.append((name, content))
+
+    drill_audit = audit_excellon_files(drill_files_raw) if drill_files_raw else None
 
     required = ["top_copper", "bottom_copper", "top_mask", "bottom_mask", "outline", "drill"]
     for idx in range(1, max(0, layers - 2) + 1):
@@ -908,8 +931,15 @@ def _inspect_gerber(path: Path, layers: int, smt: bool) -> Dict[str, Any]:
         warns.append("No silkscreen layers (GTO/GBO) found")
     if empty_files:
         fails.append(f"Empty files in Gerber bundle: {empty_files}")
-    if "drill" in found and drill_hits == 0:
+    if "drill" in found and drill_hits == 0 and (drill_audit is None or drill_audit["totalDrillRecordCount"] == 0):
         warns.append("Drill file present but 0 X/Y drill hits parsed (verify Excellon format)")
+    if drill_audit is not None:
+        for cf in drill_audit.get("conflicts") or []:
+            warns.append(f"[DRILL CONFLICT] {cf['message']}")
+        for uf in drill_audit.get("unconfirmedFiles") or []:
+            warns.append(
+                f"[CAM REVIEW REQUIRED] Drill file '{uf['file']}' format unconfirmed: {'; '.join(uf['issues'])}"
+            )
     if outline_bbox is None:
         warns.append("Could not parse board outline bounding box from outline layer")
     else:
@@ -919,14 +949,24 @@ def _inspect_gerber(path: Path, layers: int, smt: bool) -> Dict[str, Any]:
                 "promotional tier threshold (confirm live pricing on JLCPCB / 嘉立创下单助手)"
             )
 
+    drill_record_cnt = drill_audit["totalDrillRecordCount"] if (drill_audit and drill_audit["totalDrillRecordCount"] > 0) else drill_hits
+    unique_hole_cnt = drill_audit["uniquePhysicalHoleCount"] if (drill_audit and drill_audit["formatConfirmed"]) else None
+    dup_record_cnt = drill_audit["duplicateRecordCount"] if (drill_audit and drill_audit["formatConfirmed"]) else None
+
     return {
         "ok": len(fails) == 0,
+        "readOnly": True,
+        "autoDeleteForbidden": True,
         "command": "gerber",
         "expectedLayers": layers,
         "smt": smt,
         "memberCount": len(members),
         "detectedLayers": found,
-        "drillHits": drill_hits,
+        "drillHits": drill_record_cnt,
+        "drillRecordCount": drill_record_cnt,
+        "uniquePhysicalHoleCount": unique_hole_cnt,
+        "duplicateRecordCount": dup_record_cnt,
+        "drillAudit": drill_audit,
         "outlineBBox": outline_bbox,
         "fails": fails,
         "warnings": warns,
@@ -935,10 +975,27 @@ def _inspect_gerber(path: Path, layers: int, smt: bool) -> Dict[str, Any]:
 
 def cmd_gerber(args: argparse.Namespace) -> int:
     res = _inspect_gerber(Path(args.path), args.layers, args.smt)
+    da = res.get("drillAudit")
+    if da and da.get("formatConfirmed"):
+        drill_summary = (
+            f"{da['totalDrillRecordCount']} records "
+            f"(unique physical holes={da['uniquePhysicalHoleCount']}, duplicates={da['duplicateRecordCount']}, "
+            f"PTH={da['pthPhysicalHoleCount']}, NPTH={da['npthPhysicalHoleCount']}, slots={da['slotCount']})"
+        )
+    elif da:
+        drill_summary = f"{res['drillRecordCount']} raw records (format UNCONFIRMED — CAM review required)"
+    else:
+        drill_summary = str(res["drillHits"])
     text_lines = [
         f"Gerber Audit ({args.layers}-layer, smt={args.smt}): {'PASS' if res['ok'] else 'FAIL'}",
-        f"  Members: {res['memberCount']}, Layers: {sorted(res['detectedLayers'].keys())}, Drills: {res['drillHits']}",
+        f"  Members: {res['memberCount']}, Layers: {sorted(res['detectedLayers'].keys())}, Drills: {drill_summary}",
     ]
+    if da:
+        for sr in da.get("subsetRelationships") or []:
+            text_lines.append(
+                f"  [SUBSET] {sr['subsetFile']} <= {sr['supersetFile']} "
+                f"({sr['matchedPhysicalHoles']}/{sr['subsetTotalPhysicalHoles']} holes)"
+            )
     if res["outlineBBox"]:
         b = res["outlineBBox"]
         text_lines.append(
@@ -2553,6 +2610,10 @@ def cmd_trace_audit(args: argparse.Namespace) -> int:
 def cmd_pcb_score(args: argparse.Namespace) -> int:
     ext = json.loads(read_text_auto(Path(args.metrics))) if args.metrics else None
     w_cfg = json.loads(read_text_auto(Path(args.weights))) if args.weights else None
+    req_ev = json.loads(read_text_auto(Path(args.required_evidence))) if args.required_evidence else None
+    decl_roles = json.loads(read_text_auto(Path(args.declared_roles))) if args.declared_roles else None
+    dec_pairs = _load_json_list(args.decoupling_pairs, "--decoupling-pairs", wrap_key="decouplingPairs") if args.decoupling_pairs else None
+    shared_caps = [tok.strip() for e in (args.allow_shared_cap or []) for tok in e.split(",") if tok.strip()] or None
     rep = score_pcb(
         Path(args.snapshot) if args.snapshot else None,
         constraints_or_path=Path(args.constraints) if args.constraints else None,
@@ -2563,6 +2624,11 @@ def cmd_pcb_score(args: argparse.Namespace) -> int:
         rule_version=args.rule_version,
         design_id=args.design_id,
         candidate_id=args.candidate_id,
+        board_profile=args.board_profile,
+        required_evidence=req_ev,
+        declared_roles=decl_roles,
+        declared_decoupling_pairs=dec_pairs,
+        allow_shared_decoupling_caps=shared_caps,
     )
     payload = {"command": "pcb-score", **rep}
     if args.out:
@@ -2603,17 +2669,25 @@ def _load_json_list(path_str: str, flag_name: str, wrap_key: Optional[str] = Non
 
 def cmd_routing_strategy(args: argparse.Namespace) -> int:
     locks = [tok.strip() for e in (args.lock_net or []) for tok in e.split(",") if tok.strip()] or None
+    decl_roles = json.loads(read_text_auto(Path(args.declared_roles))) if args.declared_roles else None
+    series_c = [tok.strip() for e in (args.series_resistor or []) for tok in e.split(",") if tok.strip()] or None
+    diff_p = _load_json_list(args.diff_pairs, "--diff-pairs", wrap_key="differentialPairs") if args.diff_pairs else None
     rep = build_routing_strategy(
         Path(args.file),
         constraints_or_path=Path(args.constraints) if args.constraints else None,
         topology=args.topology,
         manual_locked_nets=locks,
+        declared_roles=decl_roles,
+        series_components=series_c,
+        differential_pairs=diff_p,
     )
     payload = {"command": "routing-strategy", **rep}
     lines = [
         f"Routing Strategy ({rep['topology']['topology']}): {'PASS' if rep['ok'] else 'WARN/FAIL'}",
         f"  Locked nets ({len(rep['lockedNets'])}): {rep['lockedNets']}",
         f"  Autoroute allowed ({len(rep['autorouteAllowedNets'])}): {rep['autorouteAllowedNets']}",
+        f"  Unknown nets ({len(rep['unknownNets'])}): {rep['unknownNets']} | Role conflicts: {len(rep['roleConflicts'])}",
+        f"  Signal chains: {rep['signalChains'].get('chainCount', 0)} | Diff pairs: {rep['differentialPairs'].get('pairCount', 0)}",
         f"  Missing protocol params: {len(rep['missingProtocolParams'])}, Topology checks: {len(rep['topologyChecks'])}",
     ]
     return emit(payload, args.text, lines)
@@ -2740,12 +2814,14 @@ def cmd_assembly_audit(args: argparse.Namespace) -> int:
 
 
 def cmd_layout_explore(args: argparse.Namespace) -> int:
+    cp4_fb = _load_json_dict(args.cp4_feedback, "--cp4-feedback") if args.cp4_feedback else None
     rep = explore_layout_candidates(
         Path(args.file),
         constraints_or_path=Path(args.constraints) if args.constraints else None,
         seed=args.seed,
         max_candidates=args.max_candidates,
         time_budget_sec=args.time_budget,
+        cp4_feedback=cp4_fb,
     )
     if args.svg_dir:
         d = Path(args.svg_dir)
@@ -2850,6 +2926,118 @@ def cmd_spice_report(args: argparse.Namespace) -> int:
         f"SPICE Report ({rep['circuitName']}): status={rep['status']} verified={rep['verified']} "
         f"(analyticalSubstituted={rep['analyticalFormulaSubstituted']})"
     ]
+    return emit(payload, args.text, lines)
+
+
+def cmd_via_in_pad(args: argparse.Namespace) -> int:
+    fab = _load_json_dict(args.fab_process, "--fab-process") if args.fab_process else None
+    rep = audit_via_in_pad(Path(args.file), fabrication_process=fab)
+    payload = {"command": "via-in-pad", **rep}
+    s = rep["summary"]
+    lines = [
+        f"Via-in-Pad Audit (DRC-independent): {'PASS' if rep['ok'] else 'FAIL'}",
+        f"  CheckedSMT={s['checkedSmtPadCount']} Findings={s['findingCount']} (drill={s['drillInPadCount']}, ring={s['annularRingOverlapCount']}) ExemptVIP={s['exemptedVipCount']} Thermal={s['thermalPadViaCount']}",
+    ]
+    for f in rep["findings"][:10]:
+        lines.append(f"  [{f['severity'].upper()}] {f['message']}")
+    return emit(payload, args.text, lines)
+
+
+def cmd_sensor_audit(args: argparse.Namespace) -> int:
+    specs = _load_json_dict(args.specs, "--specs") if args.specs else None
+    env = _load_json_dict(args.motion_envelope, "--motion-envelope") if args.motion_envelope else None
+    rep = audit_sensor_layout(Path(args.file), mechanical_specs=specs, motion_envelope=env)
+    alerts: List[Dict[str, Any]] = []
+    if args.compare:
+        old_rep = _load_json_dict(args.compare, "--compare")
+        old_fp = old_rep.get("revisionFingerprint") or (old_rep.get("sensorLayoutAudit") or {}).get("revisionFingerprint")
+        alerts = compare_sensor_revisions(old_fp, rep.get("revisionFingerprint"))
+    payload = {"command": "sensor-audit", **rep, "revisionAlerts": alerts}
+    if alerts:
+        payload["ok"] = False
+    s = rep["summary"]
+    lines = [
+        f"Sensor Layout Audit: {'PASS' if payload['ok'] else 'REVIEW/FAIL'} | IMUs={s['imuCount']} Pairs={s['imuPairCount']} Mags={s['magnetometerCount']} Motion={rep['motionEnvelopeStatus']}",
+        f"  Errors={s['errorCount']} Warnings={s['warningCount']} RevisionAlerts={len(alerts)}",
+    ]
+    for a in alerts[:10]:
+        lines.append(f"  [REV-ALERT] {a['code']}: {a['message']}")
+    return emit(payload, args.text, lines)
+
+
+def cmd_decoupling_audit(args: argparse.Namespace) -> int:
+    c_rep = validate_constraints(Path(args.constraints), snapshot=load_pcb_snapshot(Path(args.file))) if args.constraints else None
+    dpairs = _load_json_list(args.pairs, "--pairs", wrap_key="decouplingPairs") if args.pairs else None
+    shared = [tok.strip() for e in (args.allow_shared_cap or []) for tok in e.split(",") if tok.strip()] or None
+    declared_roles = _load_json_dict(args.declared_roles, "--declared-roles") if args.declared_roles else None
+    rep = analyze_decoupling_pairing(
+        Path(args.file),
+        constraints_rep=c_rep,
+        declared_pairs=dpairs,
+        allow_shared_caps=shared,
+        declared_roles=declared_roles,
+        stage=args.stage,
+    )
+    payload = {"command": "decoupling-audit", **rep}
+    lines = [
+        f"Decoupling Audit [{rep['stage']}]: status={rep['decouplingStatus']} passed={rep['decouplingPassed']}",
+        f"  RequiredPins={rep['requiredPowerPinCount']} ConfirmedPairs={rep['confirmedPairCount']} Unpaired={rep['unpairedPinCount']} Ambiguous={len(rep['ambiguousItems'])} Conflicts={len(rep['conflicts'])}",
+    ]
+    return emit(payload, args.text, lines)
+
+
+def cmd_project_audit(args: argparse.Namespace) -> int:
+    exp_path = args.expected_state or args.before_snapshot
+    got_path = args.reopened_state or args.after_reopen_snapshot
+    if bool(exp_path) ^ bool(got_path):
+        raise ValueError(
+            "project-audit reopen comparison requires BOTH --expected-state/--before-snapshot AND --reopened-state/--after-reopen-snapshot"
+        )
+
+    checks: Dict[str, Any] = {}
+    lines: List[str] = []
+
+    if args.open_path:
+        roots = [tok.strip() for e in (args.allowed_root or []) for tok in e.split(",") if tok.strip()] or None
+        rep_open = validate_open_project_path(args.open_path, allowed_roots=roots)
+        checks["open_path_guard"] = rep_open
+        lines.append(f"Project Open Path Guard: {'PASS' if rep_open['ok'] else 'BLOCKED'} ({rep_open['code']}) -> {rep_open['resolvedPath']}")
+
+    if exp_path and got_path:
+        exp = _load_json_dict(exp_path, "--expected-state")
+        got = _load_json_dict(got_path, "--reopened-state")
+        rep_reopen = verify_reopen_consistency(exp, got)
+        checks["reopen_consistency"] = rep_reopen
+        lines.append(f"Project Reopen Consistency: {'PASS' if rep_reopen['ok'] else 'FAIL'} (mismatches={rep_reopen['mismatchCount']})")
+        for mm in rep_reopen["mismatches"]:
+            lines.append(f"  [MISMATCH] {mm['code']}: {mm['message']}")
+
+    if args.project:
+        rep_tree = audit_project_persistence(Path(args.project))
+        checks["tree_persistence"] = rep_tree
+        lines.append(
+            f"Project Persistence Audit: {'PASS' if rep_tree['ok'] else 'BLOCKED'} (exportBlocked={rep_tree['exportBlocked']}, anomalies={rep_tree['anomalyCount']})"
+        )
+        for a in rep_tree["anomalies"]:
+            lines.append(f"  [ANOMALY] {a['code']}: {a['message']}")
+
+    if not checks:
+        raise ValueError("project-audit requires <project> directory/.eprj3, OR --open-path, OR --expected-state + --reopened-state")
+
+    if len(checks) == 1:
+        only_mode, only_rep = next(iter(checks.items()))
+        payload = {"command": "project-audit", "mode": only_mode, **only_rep}
+        return emit(payload, args.text, lines)
+
+    all_ok = all(bool(r.get("ok")) for r in checks.values())
+    export_blocked = any(bool(r.get("exportBlocked")) or not bool(r.get("ok")) for r in checks.values())
+    payload = {
+        "command": "project-audit",
+        "mode": "combined",
+        "ok": all_ok,
+        "exportBlocked": export_blocked,
+        "checks": checks,
+    }
     return emit(payload, args.text, lines)
 
 
@@ -2958,9 +3146,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ps.add_argument("--metrics", help="Optional external/synthetic metrics JSON path")
     p_ps.add_argument("--weights", help="Optional category weight overrides JSON path")
     p_ps.add_argument("--weight-profile", default="default_2layer_v1", help="Weight profile identifier")
-    p_ps.add_argument("--rule-version", help="Override ruleVersion label")
+    p_ps.add_argument("--rule-version", help="Override ruleVersion label (e.g. builtin-2.0 or legacy builtin-1.0)")
     p_ps.add_argument("--design-id", help="Override designId label")
     p_ps.add_argument("--candidate-id", default="candidate", help="Candidate identifier for comparison")
+    p_ps.add_argument("--board-profile", help="Optional board profile declaring required engineering evidence (#30)")
+    p_ps.add_argument("--required-evidence", help="Optional JSON list/object of required engineering evidence items (#30)")
+    p_ps.add_argument("--declared-roles", help="Optional JSON net-role declarations (#25)")
+    p_ps.add_argument("--decoupling-pairs", help="Optional JSON confirmed decoupling pin-to-cap pairings (#32)")
+    p_ps.add_argument("--allow-shared-cap", action="append", help="Authorized shared decoupling cap designator(s) (#32)")
     p_ps.add_argument("--out", help="Optional output path to save pcb-score/1.0 JSON")
     p_ps.add_argument("--text", action="store_true")
     p_ps.set_defaults(func=cmd_pcb_score)
@@ -2970,11 +3163,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_pc.add_argument("--text", action="store_true")
     p_pc.set_defaults(func=cmd_pcb_compare)
 
-    p_rs = sub.add_parser("routing-strategy", help="Generate topology-aware critical-net routing order & lock policy (#15)")
+    p_rs = sub.add_parser("routing-strategy", help="Generate topology-aware critical-net routing order & lock policy (#15/#25)")
     p_rs.add_argument("file", help="PCB geometry snapshot JSON")
     p_rs.add_argument("--constraints", help="Optional pcb-constraints/1.0 JSON")
     p_rs.add_argument("--topology", choices=["buck", "boost", "generic"], help="Explicit converter topology")
     p_rs.add_argument("--lock-net", action="append", help="Additional net(s) to lock from autorouting (repeatable or comma-separated)")
+    p_rs.add_argument("--declared-roles", help="Optional JSON net-role declarations (#25)")
+    p_rs.add_argument("--series-resistor", action="append", help="Series termination resistor designator(s) (#26)")
+    p_rs.add_argument("--diff-pairs", help="Optional JSON differential pair declarations (#27)")
     p_rs.add_argument("--text", action="store_true")
     p_rs.set_defaults(func=cmd_routing_strategy)
 
@@ -3027,12 +3223,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_aa.add_argument("--text", action="store_true")
     p_aa.set_defaults(func=cmd_assembly_audit)
 
-    p_le = sub.add_parser("layout-explore", help="Seeded multi-candidate legal placement exploration (#18)")
+    p_le = sub.add_parser("layout-explore", help="Seeded multi-candidate legal placement exploration & CP4 blockage co-opt (#18/#31)")
     p_le.add_argument("file", help="PCB geometry snapshot JSON")
     p_le.add_argument("--constraints", help="Optional pcb-constraints/1.0 JSON")
     p_le.add_argument("--seed", type=int, default=42)
     p_le.add_argument("--max-candidates", type=int, default=4)
     p_le.add_argument("--time-budget", type=float, default=5.0)
+    p_le.add_argument("--cp4-feedback", help="Optional JSON CP4 blockage evidence to infer movable passives & local reroute scope (#31)")
     p_le.add_argument("--svg-dir", help="Optional directory to emit per-candidate SVGs")
     p_le.add_argument("--text", action="store_true")
     p_le.set_defaults(func=cmd_layout_explore)
@@ -3071,6 +3268,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--live-ngspice", action="store_true", help="Attempt live ngspice execution if installed")
     p_sp.add_argument("--text", action="store_true")
     p_sp.set_defaults(func=cmd_spice_report)
+
+    p_vip = sub.add_parser("via-in-pad", help="DRC-independent SMT via-in-pad drill/ring audit & process exemptions (#34)")
+    p_vip.add_argument("file", help="PCB geometry snapshot JSON")
+    p_vip.add_argument("--fab-process", help="Optional JSON fabricationProcess spec (e.g. viaInPadAllowed, filledAndCappedConfirmed)")
+    p_vip.add_argument("--text", action="store_true")
+    p_vip.set_defaults(func=cmd_via_in_pad)
+
+    p_sa = sub.add_parser("sensor-audit", help="Dual-IMU lever-arm kinematics & magnetometer CRST/material audit (#33)")
+    p_sa.add_argument("file", help="PCB geometry snapshot JSON")
+    p_sa.add_argument("--specs", help="Optional JSON mechanical/IMU/magnetometer specs")
+    p_sa.add_argument("--motion-envelope", help="Optional JSON angularVelocityDegS / angularAccelerationDegS2")
+    p_sa.add_argument("--compare", help="Optional earlier sensor-audit JSON to trigger lever-arm/BOM-material alerts")
+    p_sa.add_argument("--text", action="store_true")
+    p_sa.set_defaults(func=cmd_sensor_audit)
+
+    p_da = sub.add_parser("decoupling-audit", help="Multi-supply-pin decoupling capacitor pairing & CP3/CP4 return audit (#32)")
+    p_da.add_argument("file", help="PCB geometry snapshot JSON")
+    p_da.add_argument("--constraints", help="Optional pcb-constraints/1.0 JSON")
+    p_da.add_argument("--pairs", help="Optional JSON confirmed decoupling pairs")
+    p_da.add_argument("--allow-shared-cap", action="append", help="Authorized shared capacitor designator(s)")
+    p_da.add_argument("--declared-roles", help="Optional JSON map {netName: role} for explicit power/ground role declarations")
+    p_da.add_argument("--stage", choices=["CP3", "CP4"], default="CP4")
+    p_da.add_argument("--text", action="store_true")
+    p_da.set_defaults(func=cmd_decoupling_audit)
+
+    p_pr = sub.add_parser("project-audit", help="Project open-path guard, post-save .eprj3 persistence & reopen stackup check (#35)")
+    p_pr.add_argument("project", nargs="?", help="Project directory or .eprj3 manifest path")
+    p_pr.add_argument("--open-path", help="Validate/canonicalize a project open path before CLI open")
+    p_pr.add_argument("--allowed-root", action="append", help="Allowed root directory(ies) for --open-path")
+    p_pr.add_argument("--expected-state", help="Pre-close snapshot/state JSON for reopen comparison")
+    p_pr.add_argument("--before-snapshot", help="Alias for --expected-state (pre-close snapshot/state JSON)")
+    p_pr.add_argument("--reopened-state", help="Post-reopen snapshot/state JSON for reopen comparison")
+    p_pr.add_argument("--after-reopen-snapshot", help="Alias for --reopened-state (post-reopen snapshot/state JSON)")
+    p_pr.add_argument("--text", action="store_true")
+    p_pr.set_defaults(func=cmd_project_audit)
 
     return p
 

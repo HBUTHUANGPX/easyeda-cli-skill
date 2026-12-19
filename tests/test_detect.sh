@@ -182,6 +182,94 @@ rc_arr=$?
 set -e
 assert_eq "invoke rejects array --args-file" "2" "$rc_arr"
 
+echo "=== 7. Issue #35: eda-run.sh canonical open-path & traversal guard ==="
+ALLOWED_ROOT="$TMPD/allowed_root"
+PROJ_OK="$ALLOWED_ROOT/BoardB2"
+mkdir -p "$PROJ_OK/work/tmp" "$TMPD/outside_root"
+printf '{"name":"BoardB2"}\n' > "$PROJ_OK/BoardB2.eprj3"
+printf '{"name":"Outside"}\n' > "$TMPD/outside_root/Outside.eprj3"
+ln -s "$TMPD/outside_root/Outside.eprj3" "$ALLOWED_ROOT/escape.eprj3"
+
+# 7a. Normal canonical path inside EASYEDA_ALLOWED_ROOTS passes
+EASYEDA_CLI_PATH="$BIN2/lceda-pro" EASYEDA_ALLOWED_ROOTS="$ALLOWED_ROOT" \
+  bash "$RUNNER" exec open --file "$PROJ_OK/BoardB2.eprj3" >/dev/null
+assert_eq "open allows canonical path inside allowed root" "0" "$?"
+
+# 7b. Path with `..` traversal segment is rejected with exit 2
+set +e
+out_dotdot=$(EASYEDA_CLI_PATH="$BIN2/lceda-pro" EASYEDA_ALLOWED_ROOTS="$ALLOWED_ROOT" \
+  bash "$RUNNER" exec open --file "$PROJ_OK/work/tmp/../../BoardB2.eprj3" 2>&1)
+rc_dotdot=$?
+set -e
+assert_eq "open rejects .. traversal with exit 2" "2" "$rc_dotdot"
+assert_eq "open .. rejection returns ok:false JSON" "1" "$(printf '%s' "$out_dotdot" | grep -c '"ok":false' || true)"
+
+# 7c. Symlink escaping EASYEDA_ALLOWED_ROOTS is rejected with exit 2
+set +e
+EASYEDA_CLI_PATH="$BIN2/lceda-pro" EASYEDA_ALLOWED_ROOTS="$ALLOWED_ROOT" \
+  bash "$RUNNER" exec open --file "$ALLOWED_ROOT/escape.eprj3" >/dev/null 2>&1
+rc_sym=$?
+set -e
+assert_eq "open rejects symlink outside allowed roots" "2" "$rc_sym"
+
+# 7d. Repeated root prefix anomaly is rejected with exit 2
+mkdir -p "$TMPD/work/a/work/a"
+printf '{"name":"Dup"}\n' > "$TMPD/work/a/work/a/Dup.eprj3"
+set +e
+EASYEDA_CLI_PATH="$BIN2/lceda-pro" EASYEDA_ALLOWED_ROOTS="$TMPD" \
+  bash "$RUNNER" exec open --file "$TMPD/work/a/work/a/Dup.eprj3" >/dev/null 2>&1
+rc_rep=$?
+set -e
+assert_eq "open rejects repeated root segment" "2" "$rc_rep"
+
+# 7e. Pure-Bash fallback (NO python3 in PATH!) still blocks file symlink & dangling symlink escape (#35)
+NO_PY_BIN="$TMPD/no_py_bin"
+mkdir -p "$NO_PY_BIN"
+for tool in bash sh awk basename dirname readlink tr grep sed cat rm mktemp pwd mkdir env printf; do
+  tpath=$(command -v "$tool" 2>/dev/null || true)
+  [ -n "$tpath" ] && ln -sf "$tpath" "$NO_PY_BIN/$tool"
+done
+ln -s "$TMPD/outside_root/dangling_future.eprj3" "$ALLOWED_ROOT/dangling_escape.eprj3"
+
+set +e
+PATH="$NO_PY_BIN" EASYEDA_CLI_PATH="$BIN2/lceda-pro" EASYEDA_ALLOWED_ROOTS="$ALLOWED_ROOT" \
+  "$NO_PY_BIN/bash" "$RUNNER" exec open --file "$ALLOWED_ROOT/escape.eprj3" >/dev/null 2>&1
+rc_nopy_sym=$?
+PATH="$NO_PY_BIN" EASYEDA_CLI_PATH="$BIN2/lceda-pro" EASYEDA_ALLOWED_ROOTS="$ALLOWED_ROOT" \
+  "$NO_PY_BIN/bash" "$RUNNER" exec open --file "$ALLOWED_ROOT/dangling_escape.eprj3" >/dev/null 2>&1
+rc_nopy_dang=$?
+set -e
+assert_eq "pure-bash fallback rejects file symlink outside allowed root" "2" "$rc_nopy_sym"
+assert_eq "pure-bash fallback rejects dangling symlink outside allowed root" "2" "$rc_nopy_dang"
+
+# 7f. Hardened CLI arg parsing: -f=..., -- ..., empty --file=, --timeout 5000 <ok>, project open, and doc api --search open
+set +e
+EASYEDA_CLI_PATH="$BIN2/lceda-pro" EASYEDA_ALLOWED_ROOTS="$ALLOWED_ROOT" \
+  bash "$RUNNER" exec open "-f=$PROJ_OK/work/tmp/../../BoardB2.eprj3" >/dev/null 2>&1
+rc_shortf=$?
+EASYEDA_CLI_PATH="$BIN2/lceda-pro" EASYEDA_ALLOWED_ROOTS="$ALLOWED_ROOT" \
+  bash "$RUNNER" exec open -- "--bad/../BoardB2.eprj3" >/dev/null 2>&1
+rc_dd=$?
+EASYEDA_CLI_PATH="$BIN2/lceda-pro" EASYEDA_ALLOWED_ROOTS="$ALLOWED_ROOT" \
+  bash "$RUNNER" exec open --file= >/dev/null 2>&1
+rc_empty=$?
+EASYEDA_CLI_PATH="$BIN2/lceda-pro" EASYEDA_ALLOWED_ROOTS="$ALLOWED_ROOT" \
+  bash "$RUNNER" exec project open "$PROJ_OK/work/tmp/../../BoardB2.eprj3" >/dev/null 2>&1
+rc_projopen=$?
+set -e
+assert_eq "open rejects -f=.. traversal" "2" "$rc_shortf"
+assert_eq "open rejects -- --bad/.. traversal" "2" "$rc_dd"
+assert_eq "open rejects empty --file=" "2" "$rc_empty"
+assert_eq "project open rejects .. traversal" "2" "$rc_projopen"
+
+EASYEDA_CLI_PATH="$BIN2/lceda-pro" EASYEDA_ALLOWED_ROOTS="$ALLOWED_ROOT" \
+  bash "$RUNNER" exec open --timeout 5000 "$PROJ_OK/BoardB2.eprj3" >/dev/null
+assert_eq "open allows --timeout 5000 with canonical path" "0" "$?"
+
+EASYEDA_CLI_PATH="$BIN2/lceda-pro" EASYEDA_ALLOWED_ROOTS="$ALLOWED_ROOT" \
+  bash "$RUNNER" exec doc api --search open --class-name PCB >/dev/null
+assert_eq "doc api --search open not falsely blocked by open guard" "0" "$?"
+
 echo ""
 echo "Summary: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

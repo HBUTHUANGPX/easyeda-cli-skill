@@ -23,16 +23,24 @@ import copy
 import html
 import math
 import random
+import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+from .decoupling import analyze_decoupling_pairing
 from .orientation_opt import FIXED_ORIENT_REF_RX, IMU_FP_OR_REF_RX, _rotate_bbox, _rotate_pt, _to_eff_ccw, optimize_orientations
-from .routing_strategy import build_routing_strategy
+from .return_path import analyze_return_path
+from .routing_strategy import _net_geometry_digest, build_routing_strategy
 from .scoring import compare_pcb_candidates, score_pcb
 from .snapshot import load_pcb_snapshot
-from .trace_graph import GND_NET_RX, POWER_NET_RX, _dist, _point_in_polygon, _polygon_from_region, _polygons_overlap
+from .trace_graph import GND_NET_RX, POWER_NET_RX, _dist, _point_in_polygon, _polygon_from_region, _polygons_overlap, analyze_traces
 
 CANDIDATES_SCHEMA_VERSION = "pcb-layout-candidates/1.0"
+COOPT_SCHEMA_VERSION = "pcb-cp4-coopt/1.0"
+
+RESISTOR_MOVABLE_RX = re.compile(r"^R\d+[A-Z]?$", re.IGNORECASE)
+CAP_MOVABLE_RX = re.compile(r"^C\d+[A-Z]?$", re.IGNORECASE)
+BUS_TRACK_NET_RX = re.compile(r"(?:SCL|SDA|I2C|SPI|SCK|MISO|MOSI|CAN|FS\d*|FSYNC|SYNC)", re.IGNORECASE)
 
 
 def _r4(v: float) -> float:
@@ -349,6 +357,7 @@ def explore_layout_candidates(
     time_budget_sec: float = 5.0,
     trial_router: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, Any]]] = None,
     router_metadata: Optional[Dict[str, Any]] = None,
+    cp4_feedback: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Generate & evaluate multiple legal placement candidates (`baseline`,
@@ -784,6 +793,16 @@ def explore_layout_candidates(
         for e in shortlisted
     ]
 
+    coopt_report: Optional[Dict[str, Any]] = None
+    if cp4_feedback is not None:
+        coopt_report = co_optimize_from_cp4_feedback(
+            base_snap,
+            cp4_evidence=cp4_feedback,
+            constraints_or_path=constraints_or_path,
+            seed=seed,
+            trial_router=trial_router,
+        )
+
     return {
         "ok": True,
         "readOnly": True,
@@ -804,4 +823,790 @@ def explore_layout_candidates(
         "comparison": comparison,
         "candidates": clean_candidates,
         "eliminated": eliminated,
+        "cp4CoOptimization": coopt_report,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Issue #31: CP4 blockage feedback -> movable passives & local co-optimization
+# ---------------------------------------------------------------------------
+
+def _is_protected_component(comp: Dict[str, Any], locks: Set[str]) -> bool:
+    des = comp["designator"]
+    if des in locks or comp.get("locked"):
+        return True
+    if FIXED_ORIENT_REF_RX.match(des):
+        return True
+    if IMU_FP_OR_REF_RX.search(des) or IMU_FP_OR_REF_RX.search(comp.get("footprint", "")):
+        return True
+    if re.match(r"^(?:U|IC)\d*[A-Z0-9_]*$", des, re.IGNORECASE):
+        return True
+    return False
+
+
+def analyze_cp4_blockage_feedback(
+    snapshot_or_path: Any,
+    *,
+    cp4_evidence: Optional[Dict[str, Any]] = None,
+    search_radius_mm: float = 6.5,
+    region_margin_mm: float = 3.0,
+) -> Dict[str, Any]:
+    """
+    Issue #31: Consume concrete CP4 trial-routing failure / detour / excess-via
+    locations and infer:
+      - `movableResistors` (with explicit geometric rationale)
+      - `coupledCapacitors` (adjacent passives needing coordinated shift)
+      - `localRerouteRegionMm` (tight bounding box; unrelated areas stay untouched)
+      - `protectedObjects` (locked parts, IMUs, ICs, connectors & untouched net digests)
+    """
+    if isinstance(search_radius_mm, bool) or not isinstance(search_radius_mm, (int, float)) or not math.isfinite(float(search_radius_mm)) or float(search_radius_mm) <= 0:
+        raise ValueError(f"search_radius_mm must be finite and > 0 (got {search_radius_mm!r})")
+    snap = (
+        snapshot_or_path
+        if isinstance(snapshot_or_path, dict) and snapshot_or_path.get("contentDigest")
+        else load_pcb_snapshot(snapshot_or_path)
+    )
+    comps = sorted(snap.get("components") or [], key=lambda c: c["designator"])
+    locks = {lk["designator"] for lk in (snap.get("mechanicalLocks") or [])}
+    locks |= {c["designator"] for c in comps if c.get("locked")}
+
+    ev = cp4_evidence if isinstance(cp4_evidence, dict) else {}
+    affected_nets: Set[str] = {str(n).strip() for n in (ev.get("affectedNets") or []) if str(n).strip()}
+    hot_points: List[Tuple[float, float, str]] = []
+
+    for bp in ev.get("blockedEndpoints") or []:
+        if isinstance(bp, dict) and bp.get("xMm") is not None and bp.get("yMm") is not None:
+            hot_points.append((float(bp["xMm"]), float(bp["yMm"]), str(bp.get("reason") or bp.get("net") or "blocked_endpoint")))
+            if bp.get("net"):
+                affected_nets.add(str(bp["net"]).strip())
+    for vp in list(ev.get("layerChangePoints") or []) + list(ev.get("viaHops") or []) + list(ev.get("obstacles") or []):
+        if isinstance(vp, dict) and vp.get("xMm") is not None and vp.get("yMm") is not None:
+            hot_points.append((float(vp["xMm"]), float(vp["yMm"]), str(vp.get("reason") or vp.get("net") or "excess_via_or_obstacle")))
+            if vp.get("net"):
+                affected_nets.add(str(vp["net"]).strip())
+
+    # Also auto-extract CP4 trace anomalies (open nets, detours, excess vias on non-power nets) from snapshot!
+    tr_rep = analyze_traces(snap) if snap["completeness"]["supportsAnalysis"].get("traceAudit") else None
+    if tr_rep and tr_rep.get("verified"):
+        for pr in tr_rep.get("pairs") or []:
+            pn = pr["net"]
+            if POWER_NET_RX.match(pn) or GND_NET_RX.match(pn):
+                continue
+            bad_pair = (
+                pr["status"] == "open_net"
+                or pr.get("flaggedDetour")
+                or (int(pr.get("pathViaCount") or 0) >= 2)
+                or (pn in affected_nets)
+            )
+            if bad_pair:
+                affected_nets.add(pn)
+                for ck in ("fromCoordsMm", "toCoordsMm"):
+                    co = pr.get(ck)
+                    if isinstance(co, dict) and co.get("xMm") is not None and co.get("yMm") is not None:
+                        hot_points.append((float(co["xMm"]), float(co["yMm"]), f"{pn}:{pr['status']}:vias={pr.get('pathViaCount')}"))
+        for vi in snap.get("vias") or []:
+            if vi.get("net") in affected_nets:
+                hot_points.append((float(vi["xMm"]), float(vi["yMm"]), f"via:{vi['id']}:{vi['net']}"))
+
+    if not hot_points:
+        return {
+            "ok": True,
+            "schemaVersion": COOPT_SCHEMA_VERSION,
+            "hasBlockageFeedback": False,
+            "affectedNets": sorted(affected_nets),
+            "hotPoints": [],
+            "localRerouteRegionMm": None,
+            "movableResistors": [],
+            "coupledCapacitors": [],
+            "protectedComponents": sorted(c["designator"] for c in comps if _is_protected_component(c, locks)),
+            "untouchedUnrelatedNets": sorted((snap.get("nets") or {}).keys()),
+            "protectedNetDigests": {n: _net_geometry_digest(snap, n) for n in sorted((snap.get("nets") or {}).keys())},
+        }
+
+    # Build local reroute bounding box tightly enclosing hot points + margin (clamped to board)
+    board_bb = (snap.get("boardOutline") or {}).get("bboxMm")
+    xs = [p[0] for p in hot_points]
+    ys = [p[1] for p in hot_points]
+    r_xmin = min(xs) - region_margin_mm
+    r_xmax = max(xs) + region_margin_mm
+    r_ymin = min(ys) - region_margin_mm
+    r_ymax = max(ys) + region_margin_mm
+    if board_bb:
+        r_xmin = max(board_bb["xminMm"], r_xmin)
+        r_xmax = min(board_bb["xmaxMm"], r_xmax)
+        r_ymin = max(board_bb["yminMm"], r_ymin)
+        r_ymax = min(board_bb["ymaxMm"], r_ymax)
+    local_region = {
+        "xminMm": _r4(r_xmin),
+        "yminMm": _r4(r_ymin),
+        "xmaxMm": _r4(r_xmax),
+        "ymaxMm": _r4(r_ymax),
+    }
+
+    movable_resistors: List[Dict[str, Any]] = []
+    coupled_caps: List[Dict[str, Any]] = []
+    protected_comps: List[str] = []
+
+    # Step 1: Identify movable resistors directly attached to affected nets or sitting within search_radius of hot points
+    res_coords: List[Tuple[str, float, float]] = []
+    for c in comps:
+        des = c["designator"]
+        if _is_protected_component(c, locks):
+            protected_comps.append(des)
+            continue
+        if c.get("dnp") or c.get("xMm") is None or c.get("yMm") is None:
+            continue
+        cx, cy = float(c["xMm"]), float(c["yMm"])
+        c_nets = {p.get("net") or "" for p in (c.get("pads") or []) if p.get("net")}
+        min_d_hot = min(_dist((cx, cy), (hx, hy)) for hx, hy, _ in hot_points)
+        touches_aff = bool(c_nets & affected_nets)
+
+        if RESISTOR_MOVABLE_RX.match(des) and (touches_aff or min_d_hot <= search_radius_mm):
+            # Find anchor target endpoint (e.g., locked IMU FSYNC pad) on the shared affected net
+            anchor_pts: List[Tuple[str, float, float]] = []
+            for anet in sorted(c_nets & affected_nets):
+                for oc in comps:
+                    if oc["designator"] == des:
+                        continue
+                    for op in oc.get("pads") or []:
+                        if op.get("net") == anet and op.get("xMm") is not None and op.get("yMm") is not None:
+                            if _is_protected_component(oc, locks):
+                                anchor_pts.append((f"{oc['designator']}.{op['pad']}", float(op["xMm"]), float(op["yMm"])))
+            reasons: List[str] = []
+            if touches_aff:
+                reasons.append(f"directly connected to affected net(s) {sorted(c_nets & affected_nets)}")
+            if min_d_hot <= search_radius_mm:
+                reasons.append(f"within {min_d_hot:.2f} mm of CP4 blockage/via point")
+            target_xy = None
+            if anchor_pts:
+                ax = sum(p[1] for p in anchor_pts) / len(anchor_pts)
+                ay = sum(p[2] for p in anchor_pts) / len(anchor_pts)
+                target_xy = {"xMm": _r4(ax), "yMm": _r4(ay), "anchorPads": [p[0] for p in anchor_pts]}
+            movable_resistors.append(
+                {
+                    "designator": des,
+                    "currentCoordsMm": {"xMm": cx, "yMm": cy},
+                    "currentRotationDeg": c.get("rotationDeg"),
+                    "nets": sorted(c_nets),
+                    "affectedNets": sorted(c_nets & affected_nets),
+                    "distanceToBlockageMm": _r4(min_d_hot),
+                    "targetAnchor": target_xy,
+                    "reason": "; ".join(reasons),
+                }
+            )
+            res_coords.append((des, cx, cy))
+            # Expand local reroute region to include movable resistor + its anchor
+            local_region["xminMm"] = _r4(min(local_region["xminMm"], cx - 2.0))
+            local_region["xmaxMm"] = _r4(max(local_region["xmaxMm"], cx + 2.0))
+            local_region["yminMm"] = _r4(min(local_region["yminMm"], cy - 2.0))
+            local_region["ymaxMm"] = _r4(max(local_region["ymaxMm"], cy + 2.0))
+
+    # Step 2: Identify coupled adjacent capacitors (e.g., C25/C28) inside the local corridor / near movable resistors!
+    for c in comps:
+        des = c["designator"]
+        if _is_protected_component(c, locks) or c.get("dnp") or c.get("xMm") is None or c.get("yMm") is None:
+            continue
+        if not CAP_MOVABLE_RX.match(des):
+            continue
+        cx, cy = float(c["xMm"]), float(c["yMm"])
+        in_region = (
+            local_region["xminMm"] - 1.5 <= cx <= local_region["xmaxMm"] + 1.5
+            and local_region["yminMm"] - 1.5 <= cy <= local_region["ymaxMm"] + 1.5
+        )
+        near_res = [rdes for rdes, rx, ry in res_coords if _dist((cx, cy), (rx, ry)) <= search_radius_mm]
+        min_d_hot = min(_dist((cx, cy), (hx, hy)) for hx, hy, _ in hot_points)
+        if in_region or near_res or min_d_hot <= search_radius_mm * 0.75:
+            coupled_caps.append(
+                {
+                    "designator": des,
+                    "currentCoordsMm": {"xMm": cx, "yMm": cy},
+                    "currentRotationDeg": c.get("rotationDeg"),
+                    "nearMovableResistors": sorted(near_res),
+                    "distanceToBlockageMm": _r4(min_d_hot),
+                    "reason": f"Adjacent passive capacitor in local routing corridor (near {sorted(near_res) or 'blockage'}); eligible for coordinated shift",
+                }
+            )
+
+    # Identify unrelated nets OUTSIDE the local reroute region so they are strictly protected from rip-up!
+    all_nets = sorted((snap.get("nets") or {}).keys())
+    local_nets: Set[str] = set(affected_nets)
+    for mitem in movable_resistors:
+        local_nets.update(mitem["nets"])
+    for citem in coupled_caps:
+        cc = next((x for x in comps if x["designator"] == citem["designator"]), None)
+        if cc:
+            for p in cc.get("pads") or []:
+                if p.get("net") and not POWER_NET_RX.match(p["net"]) and not GND_NET_RX.match(p["net"]):
+                    local_nets.add(p["net"])
+
+    def _seg_intersects_box(x1: float, y1: float, x2: float, y2: float, bb: Dict[str, float]) -> bool:
+        xlo, xhi = bb["xminMm"], bb["xmaxMm"]
+        ylo, yhi = bb["yminMm"], bb["ymaxMm"]
+        if max(x1, x2) < xlo or min(x1, x2) > xhi or max(y1, y2) < ylo or min(y1, y2) > yhi:
+            return False
+        if (xlo <= x1 <= xhi and ylo <= y1 <= yhi) or (xlo <= x2 <= xhi and ylo <= y2 <= yhi):
+            return True
+        # Liang-Barsky clip test for segment passing straight through box without endpoints inside
+        dx, dy = x2 - x1, y2 - y1
+        t0, t1 = 0.0, 1.0
+        for p_v, q_v in ((-dx, x1 - xlo), (dx, xhi - x1), (-dy, y1 - ylo), (dy, yhi - y1)):
+            if abs(p_v) < 1e-12:
+                if q_v < 0:
+                    return False
+            else:
+                r = q_v / p_v
+                if p_v < 0:
+                    if r > t1:
+                        return False
+                    t0 = max(t0, r)
+                else:
+                    if r < t0:
+                        return False
+                    t1 = min(t1, r)
+        return t0 <= t1
+
+    unrelated_nets: List[str] = []
+    for n in all_nets:
+        if n in local_nets or POWER_NET_RX.match(n) or GND_NET_RX.match(n):
+            continue
+        # If no track, arc, or via of net `n` enters/crosses local_region, it is 100% outside local reroute scope!
+        ntrks = [t for t in (snap.get("tracks") or []) if t.get("net") == n]
+        narcs = [a for a in (snap.get("arcs") or []) if a.get("net") == n]
+        nvias = [v for v in (snap.get("vias") or []) if v.get("net") == n]
+        touches_region = (
+            any(_seg_intersects_box(t["x1Mm"], t["y1Mm"], t["x2Mm"], t["y2Mm"], local_region) for t in ntrks)
+            or any(
+                local_region["xminMm"] <= v["xMm"] <= local_region["xmaxMm"]
+                and local_region["yminMm"] <= v["yMm"] <= local_region["ymaxMm"]
+                for v in nvias
+            )
+            or any(
+                local_region["xminMm"] <= (a.get("cxMm", 0.0) + a.get("radiusMm", 0.0))
+                and (a.get("cxMm", 0.0) - a.get("radiusMm", 0.0)) <= local_region["xmaxMm"]
+                and local_region["yminMm"] <= (a.get("cyMm", 0.0) + a.get("radiusMm", 0.0))
+                and (a.get("cyMm", 0.0) - a.get("radiusMm", 0.0)) <= local_region["ymaxMm"]
+                for a in narcs
+            )
+        )
+        if not touches_region:
+            unrelated_nets.append(n)
+
+    return {
+        "ok": True,
+        "schemaVersion": COOPT_SCHEMA_VERSION,
+        "hasBlockageFeedback": True,
+        "affectedNets": sorted(affected_nets),
+        "hotPoints": [{"xMm": _r4(x), "yMm": _r4(y), "reason": r} for x, y, r in hot_points],
+        "localRerouteRegionMm": local_region,
+        "movableResistors": movable_resistors,
+        "coupledCapacitors": coupled_caps,
+        "protectedComponents": sorted(set(protected_comps)),
+        "untouchedUnrelatedNets": sorted(unrelated_nets),
+        "protectedNetDigests": {n: _net_geometry_digest(snap, n) for n in sorted(unrelated_nets)},
+    }
+
+
+def _collect_multidim_metrics(
+    snap: Dict[str, Any],
+    constraints_or_path: Any,
+    target_nets: Sequence[str],
+) -> Dict[str, Any]:
+    """Collect target signals, peripheral bus nets (I2C/SPI/CAN), decoupling & return path metrics."""
+    from .constraints import validate_constraints
+
+    c_rep = validate_constraints(constraints_or_path, snapshot=snap) if constraints_or_path is not None else None
+    c_raw = {"constraints": c_rep["constraints"]} if isinstance(c_rep, dict) else None
+    tr = analyze_traces(snap, constraints_data=c_raw) if snap["completeness"]["supportsAnalysis"].get("traceAudit") else None
+    rp = analyze_return_path(snap) if snap["completeness"]["supportsAnalysis"].get("copperFillAudit") else None
+    dec = analyze_decoupling_pairing(snap, constraints_rep=c_rep, stage="CP4")
+    nets_map = (tr or {}).get("nets") or {}
+
+    def _net_stat(n: str) -> Dict[str, Any]:
+        rec = nets_map.get(n) or {}
+        return {
+            "planarCopperMm": rec.get("totalPlanarCopperMm"),
+            "viaCount": rec.get("viaCount"),
+            "openNet": bool(rec.get("openNet")),
+        }
+
+    target_stats = {n: _net_stat(n) for n in sorted(set(target_nets)) if n in nets_map}
+    bus_stats = {
+        n: _net_stat(n)
+        for n in sorted(nets_map.keys())
+        if n not in target_stats and BUS_TRACK_NET_RX.search(n)
+    }
+    return {
+        "targetSignals": target_stats,
+        "busSignals": bus_stats,
+        "returnPathInterruptionCount": int((rp or {}).get("summary", {}).get("referenceInterruptionCount", 0)) if rp and rp.get("verified") else None,
+        "decouplingStatus": dec.get("decouplingStatus"),
+        "decouplingCp4IssueCount": len(dec.get("cp4Findings") or []),
+        "openNetCount": int((tr or {}).get("summary", {}).get("openNetCount", 0)) if tr and tr.get("verified") else None,
+        "drcErrorCount": ((snap.get("drc") or {}).get("errorCount") if isinstance(snap.get("drc"), dict) else None),
+    }
+
+
+def _compute_multidim_regressions(base_m: Dict[str, Any], cand_m: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Return (improvements, regressions) comparing candidate against baseline across ALL tracked domains."""
+    improvements: List[Dict[str, Any]] = []
+    regressions: List[Dict[str, Any]] = []
+
+    for group_k in ("targetSignals", "busSignals"):
+        b_map = base_m.get(group_k) or {}
+        c_map = cand_m.get(group_k) or {}
+        for net in sorted(set(b_map.keys()) & set(c_map.keys())):
+            b_open, c_open = bool(b_map[net].get("openNet")), bool(c_map[net].get("openNet"))
+            if b_open and not c_open:
+                improvements.append(
+                    {
+                        "domain": group_k,
+                        "net": net,
+                        "before": b_map[net],
+                        "after": c_map[net],
+                        "message": f"{net} improved: open net routed cleanly ({c_map[net].get('planarCopperMm')} mm)",
+                    }
+                )
+                continue
+            if not b_open and c_open:
+                regressions.append(
+                    {
+                        "domain": group_k,
+                        "net": net,
+                        "before": b_map[net],
+                        "after": c_map[net],
+                        "message": f"{net} degraded: became OPEN/unrouted",
+                    }
+                )
+                continue
+            b_len, c_len = b_map[net].get("planarCopperMm"), c_map[net].get("planarCopperMm")
+            b_via, c_via = b_map[net].get("viaCount"), c_map[net].get("viaCount")
+            if b_len is not None and c_len is not None:
+                d_len = _r4(c_len - b_len)
+                d_via = (int(c_via) - int(b_via)) if (b_via is not None and c_via is not None) else 0
+                if d_len > 0.05 or d_via > 0:
+                    regressions.append(
+                        {
+                            "domain": group_k,
+                            "net": net,
+                            "deltaLengthMm": d_len,
+                            "deltaViaCount": d_via,
+                            "before": b_map[net],
+                            "after": c_map[net],
+                            "message": f"{net} degraded: length {b_len} -> {c_len} mm ({d_len:+.2f} mm), vias {b_via} -> {c_via} ({d_via:+d})",
+                        }
+                    )
+                elif d_len < -0.05 or d_via < 0:
+                    improvements.append(
+                        {
+                            "domain": group_k,
+                            "net": net,
+                            "deltaLengthMm": d_len,
+                            "deltaViaCount": d_via,
+                            "before": b_map[net],
+                            "after": c_map[net],
+                            "message": f"{net} improved: length {b_len} -> {c_len} mm ({d_len:+.2f} mm), vias {b_via} -> {c_via} ({d_via:+d})",
+                        }
+                    )
+
+    b_on, c_on = base_m.get("openNetCount"), cand_m.get("openNetCount")
+    if b_on is not None and c_on is not None:
+        if c_on > b_on:
+            regressions.append({"domain": "connectivity", "deltaOpenNets": c_on - b_on, "message": f"Open nets increased {b_on} -> {c_on}"})
+        elif c_on < b_on:
+            improvements.append({"domain": "connectivity", "deltaOpenNets": c_on - b_on, "message": f"Open nets reduced {b_on} -> {c_on}"})
+
+    b_rp, c_rp = base_m.get("returnPathInterruptionCount"), cand_m.get("returnPathInterruptionCount")
+    if b_rp is not None and c_rp is not None:
+        if c_rp > b_rp:
+            regressions.append({"domain": "return_path", "deltaInterruptions": c_rp - b_rp, "message": f"Return-path interruptions increased {b_rp} -> {c_rp}"})
+        elif c_rp < b_rp:
+            improvements.append({"domain": "return_path", "deltaInterruptions": c_rp - b_rp, "message": f"Return-path interruptions reduced {b_rp} -> {c_rp}"})
+
+    b_dc, c_dc = base_m.get("decouplingCp4IssueCount", 0), cand_m.get("decouplingCp4IssueCount", 0)
+    if c_dc > b_dc:
+        regressions.append({"domain": "decoupling", "deltaIssues": c_dc - b_dc, "message": f"Decoupling CP4 issues increased {b_dc} -> {c_dc}"})
+    elif c_dc < b_dc:
+        improvements.append({"domain": "decoupling", "deltaIssues": c_dc - b_dc, "message": f"Decoupling CP4 issues reduced {b_dc} -> {c_dc}"})
+
+    return improvements, regressions
+
+
+def co_optimize_from_cp4_feedback(
+    snapshot_or_path: Any,
+    *,
+    cp4_evidence: Optional[Dict[str, Any]] = None,
+    constraints_or_path: Any = None,
+    seed: int = 42,
+    trial_router: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """
+    Issue #31: Feedback-driven placement+routing co-optimization on isolated copies.
+
+    Compares 4 controlled variants against preserved `baseline`:
+      1. `baseline` (original placement & routing preserved verbatim)
+      2. `move_resistors_only` (align/shift only inferred movable resistors)
+      3. `move_resistors_and_caps` (co-shift adjacent capacitors + movable resistors)
+      4. `reroute_only` (zero component moves; local reroute only inside localRerouteRegionMm)
+
+    Strictly verifies rebuilt copper pours, DRC=0, 0 open nets, and intact
+    protected components + untouched unrelated net digests before accepting any
+    candidate. Falls back to advisory-only mode when `trial_router` is None.
+    """
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer (got {seed!r})")
+    base_snap = (
+        snapshot_or_path
+        if isinstance(snapshot_or_path, dict) and snapshot_or_path.get("contentDigest")
+        else load_pcb_snapshot(snapshot_or_path)
+    )
+    feedback = analyze_cp4_blockage_feedback(base_snap, cp4_evidence=cp4_evidence)
+    base_comps = sorted(copy.deepcopy(base_snap.get("components") or []), key=lambda c: c["designator"])
+    rot_conv = str(base_snap.get("rotationConvention") or "ccw_deg")
+    bottom_mirror = str(base_snap.get("bottomMirrorConvention") or "none")
+    locks = {lk["designator"] for lk in (base_snap.get("mechanicalLocks") or [])}
+    locks |= {c["designator"] for c in base_comps if c.get("locked")}
+    board_bb = (base_snap.get("boardOutline") or {}).get("bboxMm")
+    board_poly = (base_snap.get("boardOutline") or {}).get("polygon") or []
+    keepouts = [
+        (set(ko.get("layers") or ["all"]), _polygon_from_region(ko))
+        for ko in (base_snap.get("keepouts") or [])
+        if len(_polygon_from_region(ko)) >= 3
+    ]
+    slots_polys = [
+        _polygon_from_region(sl)
+        for sl in (base_snap.get("slots") or [])
+        if len(_polygon_from_region(sl)) >= 3
+    ]
+
+    rng = random.Random(int(seed))
+    mov_res_by_des = {m["designator"]: m for m in feedback["movableResistors"]}
+    coup_cap_des = [m["designator"] for m in feedback["coupledCapacitors"]]
+
+    def _try_move_resistors(comps_in: List[Dict[str, Any]], allow_shift_caps: bool) -> Tuple[List[Dict[str, Any]], List[str]]:
+        cur = copy.deepcopy(comps_in)
+        changes: List[str] = []
+
+        # If coordinated cap shift allowed, gently nudge coupled caps away from target resistor corridors first
+        if allow_shift_caps:
+            for cdes in coup_cap_des:
+                idx_c = next((i for i, cc in enumerate(cur) if cc["designator"] == cdes), None)
+                if idx_c is None:
+                    continue
+                cap = cur[idx_c]
+                # Try deterministic seeded escape offsets (left/up/down/right) to clear corridor
+                offsets = [(-2.0, 0.0), (0.0, 2.0), (0.0, -2.0), (-1.5, 1.5), (-1.5, -1.5), (2.0, 0.0)]
+                rng.shuffle(offsets)
+                for dx, dy in offsets:
+                    trial = _translate_comp(cap, dx, dy)
+                    test_l = list(cur)
+                    test_l[idx_c] = trial
+                    ok_l, _ = _placement_legal(test_l, board_bb, board_poly, keepouts, slots_polys, locks)
+                    if ok_l:
+                        cur[idx_c] = trial
+                        changes.append(f"cap_shift:{cdes}({dx:+.2f},{dy:+.2f})")
+                        break
+
+        for rdes in sorted(mov_res_by_des.keys()):
+            idx_r = next((i for i, cc in enumerate(cur) if cc["designator"] == rdes), None)
+            if idx_r is None:
+                continue
+            rmeta = mov_res_by_des[rdes]
+            rcomp = cur[idx_r]
+            target = rmeta.get("targetAnchor")
+
+            best_comp = rcomp
+            best_note: Optional[str] = None
+            cur_rot = float(rcomp.get("rotationDeg") or 0.0) % 360.0
+            cand_rots = [0.0, 90.0] if abs(cur_rot) > 1e-3 else [0.0, 90.0, 180.0]
+
+            for trot in cand_rots:
+                base_r = _apply_rotation_to_comp(rcomp, trot, rot_conv=rot_conv, bottom_mirror=bottom_mirror)
+                if target is not None:
+                    # Step along the actual resistor->anchor approach side (not hardcoded -X!)
+                    vx = base_r["xMm"] - float(target["xMm"])
+                    vy = base_r["yMm"] - float(target["yMm"])
+                    vnorm = math.hypot(vx, vy)
+                    ux = (vx / vnorm) if vnorm > 1e-4 else -1.0
+                    uy = (vy / vnorm) if vnorm > 1e-4 else 0.0
+                    tx = float(target["xMm"]) + (ux * 2.0 if abs(ux) >= 0.35 else (-2.0 if vx <= 0 else 2.0))
+                    ty = float(target["yMm"])
+                    dx_full = tx - base_r["xMm"]
+                    dy_full = ty - base_r["yMm"]
+                    cand_steps = [
+                        (dx_full, dy_full),
+                        (dx_full, dy_full + 1.2),
+                        (dx_full, dy_full - 1.2),
+                        (dx_full * 0.7, dy_full * 0.7),
+                        (dx_full * 0.4, dy_full * 0.4),
+                        (0.0, 0.0),
+                    ]
+                else:
+                    cand_steps = [(0.0, 0.0)]
+
+                for dx, dy in cand_steps:
+                    moved = _translate_comp(base_r, dx, dy)
+                    test_l = list(cur)
+                    test_l[idx_r] = moved
+                    ok_l, _ = _placement_legal(test_l, board_bb, board_poly, keepouts, slots_polys, locks)
+                    if ok_l:
+                        moved_dist = math.hypot(moved["xMm"] - rcomp["xMm"], moved["yMm"] - rcomp["yMm"])
+                        rot_changed = abs((float(moved.get("rotationDeg") or 0.0) - cur_rot) % 360.0) > 1e-3
+                        if moved_dist > 0.05 or rot_changed:
+                            best_comp = moved
+                            best_note = (
+                                f"res_move:{rdes}({rcomp['xMm']:.2f},{rcomp['yMm']:.2f}@{cur_rot:.0f}deg"
+                                f"->{moved['xMm']:.2f},{moved['yMm']:.2f}@{float(moved.get('rotationDeg') or 0.0):.0f}deg)"
+                            )
+                            break
+                if best_note:
+                    break
+            if best_note:
+                cur[idx_r] = best_comp
+                changes.append(best_note)
+        return cur, changes
+
+    def _make_copy(comps_new: List[Dict[str, Any]]) -> Dict[str, Any]:
+        s = copy.deepcopy(base_snap)
+        s.pop("contentDigest", None)
+        s["components"] = comps_new
+        return load_pcb_snapshot(s)
+
+    comps_res_only, ch_res_only = _try_move_resistors(base_comps, allow_shift_caps=False)
+    comps_res_caps, ch_res_caps = _try_move_resistors(base_comps, allow_shift_caps=True)
+
+    variants = [
+        {
+            "candidateId": "baseline",
+            "mode": "baseline",
+            "changes": [],
+            "snapshot": copy.deepcopy(base_snap),
+        },
+        {
+            "candidateId": "move_resistors_only",
+            "mode": "move_resistors_only",
+            "changes": ch_res_only,
+            "snapshot": _make_copy(comps_res_only),
+        },
+        {
+            "candidateId": "move_resistors_and_caps",
+            "mode": "move_resistors_and_caps",
+            "changes": ch_res_caps,
+            "snapshot": _make_copy(comps_res_caps),
+        },
+        {
+            "candidateId": "reroute_only",
+            "mode": "reroute_only",
+            "changes": ["local_reroute_only_fixed_placement"],
+            "snapshot": copy.deepcopy(base_snap),
+        },
+    ]
+
+    base_metrics = _collect_multidim_metrics(base_snap, constraints_or_path, feedback["affectedNets"])
+    base_score_cp4 = score_pcb(base_snap, constraints_or_path=constraints_or_path, stage="CP4", candidate_id="baseline")
+    has_base_pours = bool(base_snap.get("filledCopper") or base_snap.get("pourBoundaries"))
+
+    # Advisory-only mode when no router is supplied!
+    if trial_router is None:
+        advisory_variants = []
+        for v in variants:
+            hpwl, cross = _estimate_board_hpwl_and_crossings(v["snapshot"]["components"])
+            advisory_variants.append(
+                {
+                    "candidateId": v["candidateId"],
+                    "mode": v["mode"],
+                    "changes": v["changes"],
+                    "cp3SignalHpwlMm": hpwl,
+                    "cp3FlylineCrossings": cross,
+                    "routedVerificationPerformed": False,
+                }
+            )
+        return {
+            "ok": True,
+            "readOnly": True,
+            "userDesignModified": False,
+            "mode": "advisory_only_no_router",
+            "schemaVersion": COOPT_SCHEMA_VERSION,
+            "seed": int(seed),
+            "feedback": feedback,
+            "baselineMetrics": base_metrics,
+            "recommendedCandidateId": "baseline",
+            "variants": advisory_variants,
+            "note": "No trial_router supplied; emitted movable passives, local reroute scope, and CP3 suggestions only.",
+        }
+
+    # Execute isolated-copy trial routing for non-baseline variants and enforce strict acceptance gates!
+    strategy_plan = build_routing_strategy(base_snap, constraints_or_path=constraints_or_path)
+    strategy_with_scope = {
+        **strategy_plan,
+        "localRerouteRegionMm": feedback["localRerouteRegionMm"],
+        "affectedNets": feedback["affectedNets"],
+        "untouchedUnrelatedNets": feedback["untouchedUnrelatedNets"],
+    }
+
+    evaluated_variants: List[Dict[str, Any]] = []
+    cp4_reports: List[Dict[str, Any]] = [base_score_cp4]
+    accepted_ids: Set[str] = {"baseline"}
+
+    evaluated_variants.append(
+        {
+            "candidateId": "baseline",
+            "mode": "baseline",
+            "changes": [],
+            "accepted": True,
+            "rejectionReasons": [],
+            "metrics": base_metrics,
+            "improvements": [],
+            "regressions": [],
+            "scoreReport": base_score_cp4,
+        }
+    )
+
+    for v in variants[1:]:
+        iso_copy = copy.deepcopy(v["snapshot"])
+        try:
+            t_res = trial_router(iso_copy, {**strategy_with_scope, "cooptMode": v["mode"]})
+        except Exception as exc:
+            t_res = {"status": "failed", "error": str(exc), "snapshot": None}
+
+        r_status = str((t_res or {}).get("status") or "failed").strip().lower()
+        r_raw = (t_res or {}).get("snapshot")
+        rej_reasons: List[str] = []
+
+        if r_status != "completed" or not isinstance(r_raw, dict):
+            rej_reasons.append(f"TRIAL_ROUTER_STATUS:{r_status}")
+            evaluated_variants.append(
+                {
+                    "candidateId": v["candidateId"],
+                    "mode": v["mode"],
+                    "changes": v["changes"],
+                    "accepted": False,
+                    "rejectionReasons": rej_reasons,
+                    "metrics": None,
+                    "improvements": [],
+                    "regressions": [],
+                    "scoreReport": None,
+                }
+            )
+            continue
+
+        re_in = copy.deepcopy(r_raw)
+        re_in.pop("contentDigest", None)
+        try:
+            routed_snap = load_pcb_snapshot(re_in)
+        except Exception as exc:
+            rej_reasons.append(f"MALFORMED_ROUTER_SNAPSHOT:{exc}")
+            evaluated_variants.append(
+                {
+                    "candidateId": v["candidateId"],
+                    "mode": v["mode"],
+                    "changes": v["changes"],
+                    "accepted": False,
+                    "rejectionReasons": rej_reasons,
+                    "metrics": None,
+                    "improvements": [],
+                    "regressions": [],
+                    "scoreReport": None,
+                }
+            )
+            continue
+
+        # Gate 1: Outline, constraints/nets/keepouts/locks, & expected component placement preserved
+        out_ok, _ = _outline_matches(base_snap.get("boardOutline"), routed_snap.get("boardOutline"))
+        if not out_ok:
+            rej_reasons.append("BOARD_OUTLINE_MODIFIED")
+        plc_ok, plc_err = _components_placement_preserved(v["snapshot"]["components"], routed_snap["components"])
+        if not plc_ok:
+            rej_reasons.append(f"PLACEMENT_MUTATED_BY_ROUTER:{plc_err}")
+        cn_ok, cn_err = _constraints_and_nets_preserved(v["snapshot"], routed_snap)
+        if not cn_ok:
+            rej_reasons.append(f"CONSTRAINTS_OR_NETS_MUTATED_BY_ROUTER:{cn_err}")
+
+        # Gate 2: Untouched unrelated nets outside local region MUST keep identical geometry digest!
+        for unet, exp_dig in (feedback.get("protectedNetDigests") or {}).items():
+            act_dig = _net_geometry_digest(routed_snap, unet)
+            if act_dig != exp_dig:
+                rej_reasons.append(f"UNRELATED_NET_RIPPED_UP:{unet}")
+
+        # Gate 3: Rebuilt copper pours (including non-empty filledCopper if baseline had fills), DRC=0, 0 open nets
+        if has_base_pours and (
+            not routed_snap["completeness"]["supportsAnalysis"].get("copperFillAudit")
+            or (bool(base_snap.get("filledCopper")) and not bool(routed_snap.get("filledCopper")))
+        ):
+            rej_reasons.append("COPPER_POURS_NOT_REBUILT")
+        c_metrics = _collect_multidim_metrics(routed_snap, constraints_or_path, feedback["affectedNets"])
+        if c_metrics.get("drcErrorCount") != 0:
+            rej_reasons.append(f"DRC_NONZERO_OR_MISSING:{c_metrics.get('drcErrorCount')}")
+        if c_metrics.get("openNetCount") != 0:
+            rej_reasons.append(f"OPEN_NETS_REMAINING:{c_metrics.get('openNetCount')}")
+
+        c_score = score_pcb(routed_snap, constraints_or_path=constraints_or_path, stage="CP4", candidate_id=v["candidateId"])
+        if c_score["hardSummary"]["failCount"] > 0 or c_score["hardSummary"]["unknownCount"] > 0:
+            rej_reasons.append(f"CP4_HARD_GATE_BLOCKED:{c_score['verdict']}")
+
+        impr, regr = _compute_multidim_regressions(base_metrics, c_metrics)
+        is_accepted = len(rej_reasons) == 0
+        if is_accepted:
+            accepted_ids.add(v["candidateId"])
+            cp4_reports.append(c_score)
+
+        evaluated_variants.append(
+            {
+                "candidateId": v["candidateId"],
+                "mode": v["mode"],
+                "changes": v["changes"],
+                "accepted": is_accepted,
+                "rejectionReasons": rej_reasons,
+                "metrics": c_metrics,
+                "improvements": impr,
+                "regressions": regr,
+                "scoreReport": c_score,
+            }
+        )
+
+    comparison = compare_pcb_candidates(cp4_reports) if len(cp4_reports) >= 2 else None
+    recommended_id = "baseline"
+    if comparison and comparison.get("autoWinner") and comparison["autoWinner"] in accepted_ids:
+        # Only replace baseline if the winner strictly improves over baseline (not a tie or regression-only!)
+        if comparison["autoWinner"] != "baseline":
+            win_entry = next(x for x in evaluated_variants if x["candidateId"] == comparison["autoWinner"])
+            if win_entry["improvements"]:
+                recommended_id = comparison["autoWinner"]
+    elif comparison and comparison.get("comparable") and comparison.get("evidenceComparable") and comparison.get("isTie"):
+        # ONLY break genuine evidence-comparable ties computed by compare_pcb_candidates (strictly preserving anti-gaming!).
+        # If multiple passing variants tied for #1 while strictly beating baseline (e.g. baseline was HARD_FAIL),
+        # deterministically prefer the minimal-perturbation passing variant instead of keeping a failing baseline!
+        eligible_ids = {
+            r["candidateId"]
+            for r in (comparison.get("ranking") or [])
+            if r.get("autoSelectEligible") and r.get("candidateId") in accepted_ids
+        }
+        tied_top = [cid for cid in (comparison.get("tiedCandidateIds") or []) if cid in eligible_ids]
+        if tied_top and "baseline" not in tied_top:
+            improved_top = [
+                x
+                for x in evaluated_variants
+                if x["candidateId"] in tied_top and x["improvements"] and not x["regressions"]
+            ]
+            if improved_top:
+                improved_top.sort(
+                    key=lambda x: (
+                        len(x.get("changes") or []),
+                        0 if x["candidateId"] == "reroute_only" else 1,
+                        x["candidateId"],
+                    )
+                )
+                recommended_id = improved_top[0]["candidateId"]
+
+    return {
+        "ok": True,
+        "readOnly": True,
+        "userDesignModified": False,
+        "mode": "cp4_verified_co_optimization",
+        "schemaVersion": COOPT_SCHEMA_VERSION,
+        "seed": int(seed),
+        "feedback": feedback,
+        "baselineMetrics": base_metrics,
+        "recommendedCandidateId": recommended_id,
+        "comparison": comparison,
+        "variants": evaluated_variants,
     }

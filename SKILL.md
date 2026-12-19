@@ -15,7 +15,7 @@ description: >-
   installed client's --help and progressive doc queries; never dump a full
   doc namespace into context.
 metadata:
-  skillVersion: "2.3.0"
+  skillVersion: "2.4.0"
   verifiedClientRange: "4.1.70-4.1.128"
 ---
 
@@ -60,7 +60,7 @@ Apply detector output before doing anything else:
 3. **Strict Session, Filesystem & Financial Safety**:
    - Never close or abort `origin: "user"` sessions. Always filter `session list` by `status !== "closed"` (tolerant if absent on older builds). Always close CLI-opened sessions with `--destroy` (`eda-run cleanup-cli-sessions`).
    - Never run `stop`, `session abort`, or `mode switch` (persists globally to `config.json`) without explicit user approval.
-   - Write files **only** inside `allowedProjectRoots` (`SYS_FileSystem.getProjectsPaths()`). Use forward slashes (`/`) in paths and `--code-file` for non-trivial `invoke` scripts (Windows ~32 KB cmdline limit). Prefer `saveFileToFileSystem` over Base64-in-JSON for binary exports.
+   - Write files **only** inside `allowedProjectRoots` (`SYS_FileSystem.getProjectsPaths()`). Use canonical forward-slash (`/`) paths — **never** pass `..`, repeated root prefixes, or symlinks escaping allowed roots to `open` (`eda-run.{sh,ps1}` blocks them; run `audit_artifacts.py project-audit` after save to catch duplicate UUIDs, empty shells, or reopen drift). Use `--code-file` for non-trivial `invoke` scripts (Windows ~32 KB cmdline limit). Prefer `saveFileToFileSystem` over Base64-in-JSON for binary exports.
    - **FORBIDDEN without explicit user authorization**: NEVER call any order-placing or silent order-upload API (`placePcbOrder`, `placeSmtComponentsOrder`, `placeComponentsOrder`, `place3DShellOrder`, `getPcbOrderUrl`, `getSmtComponentsOrderUrl`, `getComponentsOrderUrl`, `getLayoutOrderUrl`, `get3DShellOrderUrl` — note `get*OrderUrl` silently bypasses DRC and uploads order data!).
 4. **Hardware Engineering & Physical Safety Guardrails**:
    - **Never hallucinate LCSC part numbers (`Cxxxxxx`)** or footprints — always query `LIB_Device` live and verify pinout/polarity via `SCH_SourcePin.getGeometry()` after placement.
@@ -74,11 +74,11 @@ Apply detector output before doing anything else:
 | :--- | :--- | :--- |
 | CLI/API debugging, Source barriers, PCB alpha, async jobs, Chinese→English search terms | `references/api-and-runtime.md` | `scripts/eda-run.{sh,ps1}` |
 | Part search (LCSC Basic/Extended), schematic capture, wiring, overlap check, ERC/netlist | `references/schematic-and-parts.md` | `scripts/eda-run.{sh,ps1}`, `scripts/audit_artifacts.py` (`netlist`, `component-integrity`) |
-| ECO to PCB, JLC stackup/DRC, placement, routing, pour, 4-Gate sign-off, Visual QA, Gerber/BOM/CPL | `references/pcb-and-manufacturing.md` | `scripts/eda-run.{sh,ps1}`, `scripts/audit_artifacts.py` (`bom-cpl`, `pcb-audit`, `gerber`, `manifest`) |
-| PCB geometry snapshot, traceable constraints, copper trace/detour graph, CP3/CP4 quality scoring & candidate comparison | `references/pcb-evaluation-and-scoring.md` | `scripts/audit_artifacts.py` (`snapshot-check`, `constraints-check`, `trace-audit`, `pcb-score`, `pcb-compare`) |
-| Smart layout partitioning, orientation opt, assembly/robot-board audit, candidate exploration, routing strategy, return path, PDN, trace opt & PCB review/diff | `references/layout-and-routing-optimization.md` | `scripts/audit_artifacts.py` (`layout-partition`, `orientation-opt`, `assembly-audit`, `layout-explore`, `routing-strategy`, `return-path-audit`, `power-pdn-audit`, `trace-optimize`, `pcb-review`) |
+| ECO to PCB, JLC stackup/DRC, placement, routing, pour, 4-Gate sign-off, Visual QA, Gerber/Excellon/VIP/BOM/CPL | `references/pcb-and-manufacturing.md` | `scripts/eda-run.{sh,ps1}`, `scripts/audit_artifacts.py` (`bom-cpl`, `pcb-audit`, `gerber`, `via-in-pad`, `manifest`) |
+| PCB geometry snapshot, traceable constraints, unified net roles, logical chains, diff pairs, 4L return path, CP3/CP4 scoring & comparison | `references/pcb-evaluation-and-scoring.md` | `scripts/audit_artifacts.py` (`snapshot-check`, `constraints-check`, `trace-audit`, `pcb-score`, `pcb-compare`) |
+| Smart layout partitioning, orientation opt, CP4 co-opt, decoupling/sensor/assembly audit, routing strategy, return path, PDN, trace opt & review/diff | `references/layout-and-routing-optimization.md` | `scripts/audit_artifacts.py` (`layout-partition`, `orientation-opt`, `assembly-audit`, `sensor-audit`, `decoupling-audit`, `layout-explore`, `routing-strategy`, `return-path-audit`, `power-pdn-audit`, `trace-optimize`, `pcb-review`) |
 | Reusable circuit module templates (555/IMU) & optional SPICE analog transient/sweep verification | `references/design-templates-and-simulation.md` | `scripts/audit_artifacts.py` (`template-check`, `spice-report`), `templates/*.json` |
-| `.eprj3` Git/LFS, two-way sync, `format validate`, snapshots, legacy audit, ECO diff, MCU pinmap | `references/project-git-and-workflow.md` | `scripts/eda-run.{sh,ps1} validate`, `scripts/audit_artifacts.py` (`diff`, `pinmap`) |
+| `.eprj3` Git/LFS, two-way sync, persistence/reopen audit, `format validate`, snapshots, legacy audit, ECO diff, MCU pinmap | `references/project-git-and-workflow.md` | `scripts/eda-run.{sh,ps1} validate`, `scripts/audit_artifacts.py` (`project-audit`, `diff`, `pinmap`) |
 | MCP server setup (`stdio`/`http`), CLI vs MCP choice, extensions (`doc external`), sibling EasyEDA skills | `references/mcp-and-ecosystem.md` | `scripts/detect-easyeda-cli.{sh,ps1}` |
 | Step-by-step end-to-end playbooks (R1–R10) | `references/recipes.md` | All scripts above as needed |
 
@@ -86,9 +86,9 @@ Apply detector output before doing anything else:
 
 - **Tier 0 (Zero Dependencies — Pure Bash / PowerShell 5.1+)**:
   - `scripts/detect-easyeda-cli.{sh,ps1,cmd}` — cross-platform client detection, `--doctor` bridge/mode/roots/layout health check, advisory `minVersionGates`.
-  - `scripts/eda-run.{sh,ps1}` — EPIPE-safe `exec`, `--code-file` `invoke` (UTF-8 & Win32-quoted on Windows), recursive `.eprj3` `validate` (checks nested `value.ok`), safe `cleanup-cli-sessions`.
+  - `scripts/eda-run.{sh,ps1}` — EPIPE-safe `exec` (with canonical open-path & traversal guard), `--code-file` `invoke` (UTF-8 & Win32-quoted on Windows), recursive `.eprj3` `validate` (checks nested `value.ok`), safe `cleanup-cli-sessions`.
 - **Tier 1 (Optional Python 3.8+ Stdlib Only — Zero `pip` Packages)**:
-  - `scripts/audit_artifacts.py` (+ `scripts/pcb_eval/`) — offline deterministic auditing (`netlist`, `bom-cpl`, `pcb-audit`, `component-integrity`, `gerber`, `diff`, `pinmap`, `manifest`), PCB evaluation (`snapshot-check`, `constraints-check`, `trace-audit`, `pcb-score`, `pcb-compare`), layout/routing/PDN/assembly optimization & review (`layout-partition`, `orientation-opt`, `assembly-audit`, `layout-explore`, `routing-strategy`, `return-path-audit`, `power-pdn-audit`, `trace-optimize`, `pcb-review`), plus `template-check` & `spice-report`. If Python 3 is unavailable, use the native in-editor fallbacks noted in the references.
+  - `scripts/audit_artifacts.py` (+ `scripts/pcb_eval/`, 28 subcommands) — offline deterministic auditing (`netlist`, `bom-cpl`, `pcb-audit`, `component-integrity`, `gerber` w/ Excellon physical-hole dedup, `via-in-pad`, `project-audit`, `diff`, `pinmap`, `manifest`), PCB evaluation (`snapshot-check`, `constraints-check`, `trace-audit`, `pcb-score`, `pcb-compare`), layout/routing/PDN/sensor/decoupling/assembly optimization & review (`layout-partition`, `orientation-opt`, `assembly-audit`, `sensor-audit`, `decoupling-audit`, `layout-explore`, `routing-strategy`, `return-path-audit`, `power-pdn-audit`, `trace-optimize`, `pcb-review`), plus `template-check` & `spice-report`. If Python 3 is unavailable, use the native in-editor fallbacks noted in the references.
 
 ## 5. Required Completion Report
 
