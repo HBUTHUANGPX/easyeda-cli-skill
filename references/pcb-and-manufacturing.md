@@ -1,0 +1,82 @@
+# PCB Layout, JLCPCB Stackup/DFM, 4-Gate Sign-Off & Manufacturing Export
+
+> Always confirm exact method signatures on the installed build via `doc api --class-name <Class> --method-name <method>`. Never invoke financial order APIs automatically.
+
+## 1. Coordinate & Unit Conversion Discipline
+
+| Domain | Native Unit | Conversion from mm |
+| :--- | :--- | :--- |
+| Schematic (`SCH_PAGE`, `SYMBOL`) | `10 mil` (`0.254 mm`) | `sch = mm / 0.254` |
+| PCB (`PCB`, `FOOTPRINT`) | `mil` (`0.0254 mm`) | `mil = mm / 0.0254` |
+| Mechanical / Spec / Gerber (`%MOMM*%`) | `mm` | `1 mm = 39.3700787 mil` |
+
+Use `PCB_Document.getCanvasOrigin()` / `setCanvasOrigin()` / `convertCanvasOriginToDataOrigin()` (verify via `doc api`) so mechanical coordinates and exported STEP origin align cleanly with mechanical enclosures (conventionally bottom-left board corner or datum mounting hole).
+
+## 2. Schematic-to-PCB ECO, Board Outline & Layer Stackup
+
+1. **ECO Sync**: Activate the PCB document, await `DMT_EditorControl.waitForDocumentReady(tabId)`, and run `PCB_Document.importChanges(...)` (verify signature). Cross-check imported component count and net count against the schematic; resolve missing footprints or pin-count mismatches before placement.
+2. **Board Outline & Mechanical Locks**:
+   - Place board outline (`BoardOutline` layer), internal cutouts, mounting holes (`M2/M2.5/M3` with screw-head courtyard keepouts), and edge-critical connectors (USB-C overhang, buttons, LEDs, headers) first, then **lock** them before placing remaining parts.
+   - Wrap batch PCB edits in `PCB_Document.beginCommandGroup()` / `commitCommandGroup()` / `rollbackCommandGroup()` (v4.1.93+; see `references/api-and-runtime.md`).
+3. **Layer Count & JLCPCB Indicative Stackups** (`PCB_Layer.setTheNumberOfCopperLayers`, `getStackup`, `getAllLayers`):
+   - Standard 4-layer assignment: `L1 Signal (Top)` / `In1 GND` / `In2 Power` / `L4 Signal (Bottom)`.
+   - Typical JLCPCB / 嘉立创 4-layer economic stackup IDs: `JLC04161H-7628` (1.6 mm) and `JLC04161H-3313` (1.6 mm).
+   - **Critical copper-weight caveat**: JLCPCB 4-layer economic stackups default to **1 oz outer / 0.5 oz inner copper**. Size inner-layer power planes/traces accordingly for high current, and always verify exact controlled-impedance trace widths (USB 90 Ω, single-ended 50 Ω, CAN/Ethernet 100–120 Ω) in the live JLCPCB / 嘉立创 impedance calculator.
+
+## 3. Design Rules (`PCB_Drc`), Net Classes & JLC Economic Thresholds
+
+All PCB design rules live under **`PCB_Drc`** (there is no `PCB_DesignRule` class). Inspect `doc api --class-name PCB_Drc` for:
+- Rule profiles: `getCurrentRuleConfiguration`, `overwriteCurrentRuleConfiguration`, `saveRuleConfiguration`
+- Classification: `createNetClass`, `addNetToNetClass`, `createDifferentialPair`, `createEqualLengthNetGroup`
+- Checks: `check`, `checkDetailed`, `getDrcResult`
+
+**Typical JLCPCB / 嘉立创 Economic-Tier Indicative Thresholds** (*always confirm live rules & pricing on JLCPCB / 嘉立创下单助手*):
+- Board outline: `<= 100 × 100 mm` for standard promotional prototyping tier.
+- Trace width / spacing: `>= 5 mil / 5 mil` (4-layer+) or `>= 6 mil / 6 mil` (2-layer) to stay safely inside economic tier.
+- Via size: `>= 0.3 mm` drill / `0.45 mm` pad diameter avoids fine-drill surcharges (`0.2 / 0.35 mm` or VIPPO/via-in-pad often adds cost or requires plugged vias).
+- Copper-to-board-edge clearance: `>= 0.3 mm` (`~12 mil`); silkscreen line width `>= 5–6 mil`, text height `>= 35–40 mil`, no silkscreen on pads.
+- Separate net classes before routing: power rails (wider trace per current budget), differential pairs (`USB_DP/DM`, `CAN_H/L`), and high-voltage isolation classes.
+
+## 4. Placement, Hybrid Routing, Copper Pour & DFM Hygiene
+
+- **Placement Order**: Locked mechanicals/connectors → Core MCU centered and rotated to minimize ratline crossings (`PCB_Document.getRatlines()`) → Power stage isolated near input → Decoupling caps `<= 2 mm` from IC supply pins → Crystal `<= 5 mm` from MCU clock pins → Peripherals grouped near their connectors.
+- **Critical Subcircuit Layout Redlines**:
+  - **Buck/Boost DC-DC**: Minimize hot switching loop (input cap → switch/IC → inductor → output cap); keep SW node short and wide; do not route sensitive signals under the inductor.
+  - **Crystal**: Keep trace pair short and symmetric; keep ground plane clean underneath; avoid crossing digital/power traces.
+  - **ESD Protection (USB/CAN/I/O)**: Place ESD diodes strictly inline between the connector and the protected IC (never on a long stub).
+  - **RF / Wireless Antennas (Wi-Fi/BLE)**: Full all-layer copper & routing keepout under and around antenna clearance zone per module datasheet.
+- **Hybrid Routing Strategy**:
+  1. Hand-route (or script-route) power trunks, decoupling returns, crystal, ESD/USB differential pairs, and sensitive analog lines first, then lock them.
+  2. Route remaining low-speed signals via non-blocking `PCB_Document.startAutoRouting(...)` + `getAutoJobStatus(...)` (avoid blocking `autoRouting()` 900 s cap), OR export DSN (`PCB_ManufactureData.getDsnFile`) → run `easyeda-pcb-router` / Freerouting → import via `PCB_Document.importAutoRouteSesFile(...)`.
+- **Copper Pour & Thermal Relief**:
+  - Add GND/power pours with **thermal relief** on THT/SMD pads (prevents cold solder joints), enable **remove dead copper (isolated islands)**, add stitching vias along board edges and next to signal layer-change vias, and **ALWAYS rebuild all copper pours after any track/via edit** before running final DRC.
+- **Silkscreen, Paste & JLC Order Code**:
+  - Keep silkscreen readable (`0°` / `90°`), off pads, with clear pin-1 marks, polarity `+`/`-`, board rev/date, and pin header labels (`5V GND TX RX`).
+  - Place `JLCJLCJLCJLC` in an unobtrusive silkscreen area so JLCPCB prints its production order number there instead of over logos or dense labels.
+  - For QFN thermal pads, use segmented paste-mask windows and plugged/tented vias to avoid solder wicking/voids; add fiducials + 5 mm tooling rails if panelizing for SMT.
+
+## 5. High-Voltage, Battery & Financial Safety Redlines
+
+- **Electrical / Physical Safety Halt**: Any board involving **AC mains, `>48 V` DC power buses, or Li-Ion/LiPo cells** MUST stop for human engineering sign-off on IEC creepage/clearance, isolation slots, overcurrent fusing, reverse-polarity protection, TVS clamping, and BMS/thermal safety.
+- **FORBIDDEN Financial / Silent Cloud-Upload APIs**:
+  - NEVER call `placePcbOrder`, `placeSmtComponentsOrder`, `placeComponentsOrder`, `place3DShellOrder`, **`getPcbOrderUrl`, `getSmtComponentsOrderUrl`, `getComponentsOrderUrl`, `getLayoutOrderUrl`, or `get3DShellOrderUrl`** without explicit user authorization!
+  - Note: `get*OrderUrl` methods execute **silently without dialogs or DRC checks** and upload manufacturing/order data directly. Always export local files only.
+
+## 6. 4-Gate Hardware Sign-Off Pipeline & Bounded DRC Loop
+
+Never declare a PCB "done" until all 4 gates pass:
+- **Gate 1 (Format Integrity)**: `scripts/eda-run.{sh,ps1} validate <project-dir>` → `0` ERRORs.
+- **Gate 2 (Schematic ERC & Netlist)**: `SCH_Drc.check` = `0` errors + `audit_artifacts.py netlist` = `0` FAILs (and spec traceability verified against user requirements).
+- **Gate 3 (PCB DRC & Ratlines)**: Rebuild pours → `PCB_Drc.checkDetailed(...)` = `0` errors + `PCB_Document.getRatlines()` = `0` unrouted connections.
+  - *Bounded auto-fix loop*: Group violations by type (clearance, width, unrouted, silk-on-pad, edge clearance); iterate automated fixes for at most **3 rounds**; if violations remain, stop and report exact coordinates/nets to the user.
+- **Gate 4 (Manufacturing Artifacts & Visual QA)**:
+  1. Export locally via `PCB_ManufactureData` (`getGerberFile`, `getBomFile`, `getPickAndPlaceFile`, `get3DFile`, `getPdfFile`, optionally `getInteractiveBomFile` for hand-soldering iBOM) saved inside `allowedProjectRoots` via `saveFileToFileSystem`.
+  2. Adapt BOM/CPL headers & ordering notes to the detected `edition` (`mainland` → 嘉立创下单助手 / 立创商城 vs `international` → JLCPCB / LCSC).
+  3. Run deterministic offline audits:
+     ```bash
+     python3 "<skill-dir>/scripts/audit_artifacts.py" gerber "<gerber.zip>" --layers 4 --smt --text
+     python3 "<skill-dir>/scripts/audit_artifacts.py" bom-cpl --bom "<bom.csv>" --cpl "<cpl.csv>" --gerber "<gerber.zip>" --text
+     python3 "<skill-dir>/scripts/audit_artifacts.py" manifest "<release-dir>" --out "<release-dir>/release_manifest.json"
+     ```
+  4. **Multimodal Visual QA**: Export high-res Top/Bottom/Silkscreen 2D + 3D images (saved via `saveFileToFileSystem`) and inspect them visually for clipped silkscreen, reversed connectors, crowded pads, or mechanical collisions.
+  5. **SMT Rotation Watchlist**: Always flag high-risk parts (QFN, SOT-23, diodes, LEDs, polarized caps, USB-C, custom footprints) for mandatory human check in the JLCPCB / 嘉立创 **3D SMT assembly preview** before paying.

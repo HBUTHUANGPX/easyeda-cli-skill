@@ -1,237 +1,96 @@
-# EasyEDA CLI Skill
+# EasyEDA / JLCEDA Pro CLI Skill (`easyeda-cli`)
 
 **English** | [中文](#中文)
 
-A skill for Claude Code and other SKILL.md-compatible AI agents. It lets the
-agent drive the **EasyEDA Pro / JLCEDA Pro (嘉立创EDA专业版) desktop client**
-through the client's built-in command line, and ships a **cross-platform
-detector** that tells the agent where the client is installed, which edition it
-is, and whether it is on `PATH`.
+An engineering-grade AI Agent Skill for driving **EasyEDA Pro (`easyeda-pro`)** and **JLCEDA Pro / 嘉立创EDA专业版 (`lceda-pro`)** desktop clients via their built-in CLI and MCP server.
 
-- Works on **Windows, macOS and Linux**.
-- Detects both editions: `easyeda-pro` (international) and `lceda-pro`
-  (mainland China).
-- Read-only detection: it never installs, launches or closes the editor.
-- No Node.js or Python required — only Bash or Windows PowerShell.
+Built on top of [`easyeda/easyeda-cli-skill`](https://github.com/easyeda/easyeda-cli-skill) with progressive-disclosure architecture, hardened cross-platform scripts, discovery-first hardware workflows, and offline manufacturing/netlist verification.
+
+### Key Capabilities
+- **Thin Always-Loaded Kernel (`SKILL.md` ~130 lines)**: Slashes baseline context overhead by ~80% while loading domain guides on demand from `references/`.
+- **Two-Tier Dependency Contract**:
+  - **Tier 0 (Zero Dependencies — Pure Bash or Native Windows PowerShell 5.1+)**: `detect-easyeda-cli.{sh,ps1,cmd}` and `eda-run.{sh,ps1}` (EPIPE-safe execution, UTF-8 Win32-safe `--code-file` invoke, recursive `format validate`, safe CLI-session cleanup).
+  - **Tier 1 (Optional Python 3.8+ Stdlib Only — Zero `pip` Installs)**: `scripts/audit_artifacts.py` for offline `netlist`, `bom-cpl` (UTF-16LE TSV & UTF-8 CSV), `gerber` (MM/INCH auto-parse), `.eprj3` semantic `diff`, MCU `pinmap` (`board_pins.h`), and SHA256 `manifest` generation.
+- **Discovery-First Hardware Guardrails**: Strictly queries the installed client's `--help` and `doc api` / `doc format`, enforces Source API barriers & PCB command groups, prevents fabricated LCSC parts, blocks silent order-upload APIs (`place*Order` / `get*OrderUrl`), and enforces 4-Gate manufacturing sign-off.
 
 ---
 
 ## English
 
-### What it does
-
-Once installed, the skill teaches the agent to:
-
-1. **Detect the client** — installation directory, executable, edition,
-   version, build id, and `PATH` status (see
-   `scripts/detect-easyeda-cli.sh` / `.ps1`).
-2. **Discover commands at runtime** — always from the installed version's
-   `--help`, never from memory.
-3. **Drive the editor safely** — open/modify `.eprj3` projects, read and write
-   schematic data through the fast asynchronous Source APIs (awaiting the
-   correct wait barrier), draw on the canvas when needed, export
-   netlist/BOM/Gerber/STEP/screenshots, query the editor API and the design-file
-   format through the `doc` command family, and close sessions it created.
-
 ### Requirements
 
-| Item | Requirement |
-| --- | --- |
-| EasyEDA Pro desktop client | v4.1.70+ for the CLI; v4.1.118+ recommended (Source APIs from v4.1.83, persistence wait from v4.1.106, canvas-consistency wait from v4.1.118) |
-| Agent | Claude Code or any agent that loads `SKILL.md` skills |
-| Script runtime | Bash (macOS/Linux, or Git Bash/WSL on Windows) **or** Windows PowerShell |
+| Component | Requirement |
+| :--- | :--- |
+| Desktop client | EasyEDA Pro (`easyeda.com`) or JLCEDA Pro (`lceda.cn`) **v4.1.70+** (`v4.1.118+` recommended for full Source APIs & wait barriers). Browser edition has no CLI. |
+| Core scripts (Tier 0) | Bash (macOS/Linux/Git Bash/WSL) **or** Windows PowerShell 5.1+ |
+| Offline auditor (Tier 1, optional) | Python 3.8+ (standard library only; no packages needed) |
 
-Download the client from [easyeda.com](https://easyeda.com/page/download)
-(international edition) or [lceda.cn](https://lceda.cn/page/download) (mainland
-edition). The browser edition does not support the CLI; the desktop client
-supports it in online, half-offline and offline modes.
+### Installation (Multi-Agent Compatible)
 
-Examples in `SKILL.md` use the international executable `easyeda-pro`; on the
-mainland edition, substitute `lceda-pro`.
+Place this folder directly as `easyeda-cli` (ensuring `SKILL.md` sits directly inside `easyeda-cli/SKILL.md`, NOT nested under an extra folder):
 
-### Install from the GitHub ZIP (no Git needed)
+| Tool | Recommended Path |
+| :--- | :--- |
+| Universal / Antigravity / Codex / OpenCode | `~/.agents/skills/easyeda-cli` |
+| Claude Code (macOS / Linux) | `~/.claude/skills/easyeda-cli` (or symlink `-> ../../.agents/skills/easyeda-cli`) |
+| Claude Code (Windows) | `%USERPROFILE%\.claude\skills\easyeda-cli` |
+| Project-local repo skill | `<repo>/.agents/skills/easyeda-cli` |
 
-1. Open **https://github.com/easyeda/easyeda-cli-skill**.
-2. Click the green **Code** button → **Download ZIP**
-   (direct link: <https://github.com/easyeda/easyeda-cli-skill/archive/refs/heads/main.zip>).
-3. Extract the ZIP. You get a folder named `easyeda-cli-skill-main`.
-4. Rename that folder to **`easyeda-cli`**.
-5. Move it into your personal skills directory:
-   - **Windows:** `C:\Users\<your-name>\.claude\skills\easyeda-cli`
-   - **macOS / Linux:** `~/.claude/skills/easyeda-cli`
-6. Check the layout: `SKILL.md` must be **directly inside** the folder —
-   `...\.claude\skills\easyeda-cli\SKILL.md`. Do not leave an extra nested
-   folder such as `easyeda-cli\easyeda-cli-skill-main\SKILL.md`.
-7. Restart Claude Code (or open a new session) so it picks up the skill.
-
-If an older skill with the same name already exists, replace that folder with
-this one.
-
-#### Verify the installation
+### Verify Installation
 
 ```bash
-bash ~/.claude/skills/easyeda-cli/scripts/detect-easyeda-cli.sh --text
+# macOS / Linux / Git Bash / WSL
+bash ~/.agents/skills/easyeda-cli/scripts/detect-easyeda-cli.sh --text --doctor
 ```
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.claude\skills\easyeda-cli\scripts\detect-easyeda-cli.ps1" -Text
+# Native Windows PowerShell
+powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.claude\skills\easyeda-cli\scripts\detect-easyeda-cli.ps1" -Text -Doctor
 ```
 
-You should see the detected edition, installation directory, executable and
-version. If nothing is found, install the desktop client v4.1.70+ first.
+### Repository Layout
 
-### Install by handing one sentence to an AI agent
-
-Copy the sentence below into Claude Code (or another agent that can run shell
-commands and write files):
-
-> Install the Claude Code skill from https://github.com/easyeda/easyeda-cli-skill :
-> download the repository ZIP, extract it, rename the extracted folder to
-> `easyeda-cli`, place it at `~/.claude/skills/easyeda-cli` (on Windows:
-> `%USERPROFILE%\.claude\skills\easyeda-cli`) so that `SKILL.md` is directly
-> inside that folder, then run `scripts/detect-easyeda-cli.sh --text` and report
-> the detected EasyEDA Pro edition, installation path and version.
-
-The agent will download, unpack, place and verify the skill. Restart Claude Code
-afterwards if the skill does not appear immediately.
-
-### Use it
-
-Just ask in natural language, for example:
-
-- “Detect my EasyEDA Pro installation.”
-- “Use easyeda-cli to export the netlist of `D:/work/board.eprj3`.”
-- “Draw this circuit in EasyEDA Pro and save it as a new project.”
-
-The skill starts every session by running the detector, then discovers the
-current CLI commands from `--help` before acting.
-
-### Repository layout
-
-| Path | Purpose |
-| --- | --- |
-| `SKILL.md` | Skill instructions loaded by the agent |
-| `scripts/detect-easyeda-cli.sh` | Detector for Linux, macOS and Windows (Git Bash/WSL) |
-| `scripts/detect-easyeda-cli.ps1` | Detector for native Windows PowerShell |
-| `scripts/detect-easyeda-cli.cmd` | Double-click / cmd wrapper for the PowerShell detector |
-| `README.md` | This file |
-
-### License
-
-[Apache-2.0](LICENSE)
-
-[Back to top](#easyeda-cli-skill)
+| Path | Role |
+| :--- | :--- |
+| `SKILL.md` | Thin always-loaded routing kernel & hard redlines |
+| `scripts/detect-easyeda-cli.{sh,ps1,cmd}` | Hardened zero-dep cross-platform client & health detector |
+| `scripts/eda-run.{sh,ps1}` | Zero-dep EPIPE-safe CLI wrapper (`exec`, `invoke`, `validate`, `cleanup-cli-sessions`) |
+| `scripts/audit_artifacts.py` | Optional stdlib-only Python offline auditor (`netlist`, `bom-cpl`, `gerber`, `diff`, `pinmap`, `manifest`) |
+| `references/api-and-runtime.md` | Source APIs, wait barriers, PCB command groups, error recovery, ZH→EN glossary |
+| `references/schematic-and-parts.md` | LCSC Basic/Extended live search, `10 mil` grid, `getGeometry()`, overlap/ERC/netlist loop |
+| `references/pcb-and-manufacturing.md` | Units, JLC 2/4/6L stackups, `PCB_Drc`, routing/pour, 4-Gate sign-off, Visual QA, SMT/DFM safety |
+| `references/project-git-and-workflow.md` | `.eprj3` two-way sync, Git/LFS, snapshots, CP1–CP5 human gates, legacy audit, delivery report |
+| `references/mcp-and-ecosystem.md` | MCP `stdio`/`http` config templates, CLI vs MCP guide, EasyEDA sibling skills & extensions |
+| `references/recipes.md` | 8 discovery-first end-to-end engineering playbooks (R1–R8) |
+| `tests/` | Offline unit tests (`test_detect.sh`, `test_detect.ps1`, `test_audit_artifacts.py`, `check_skill_integrity.py`) |
 
 ---
 
 ## 中文
 
-[English](#english) | **中文**
+### 简介
 
-这是一个面向 Claude Code 及其他支持 `SKILL.md` 的 AI Agent 的 skill。它让 Agent
-通过客户端内置的命令行驱动**嘉立创EDA专业版（EasyEDA Pro）桌面客户端**，并自带
-**跨平台安装检测脚本**，告诉 Agent 客户端装在哪里、是哪个发行版、版本多少、是否
-已经在 `PATH` 中。
+面向 Claude Code、Antigravity、Codex、Cursor、OpenCode、QwenCode 等支持 `SKILL.md` 的 AI Agent 的**嘉立创EDA专业版（`lceda-pro`）/ EasyEDA Pro（`easyeda-pro`）桌面客户端 CLI 增强技能包**。
 
-- 支持 **Windows、macOS、Linux** 三大系统。
-- 自动区分国际版 `easyeda-pro` 与国内版 `lceda-pro`。
-- 检测过程只读：不会安装、启动或关闭编辑器。
-- 不依赖 Node.js / Python，只需要 Bash 或 Windows PowerShell。
+- **双层依赖契约**：
+  - **Tier 0 零依赖核心**（纯 Bash / Windows PowerShell 5.1+）：跨平台客户端探测、健康检查、`EPIPE` 防护执行器、`--code-file` 安全调用、递归 `format validate` 与孤儿 CLI 会话清理。
+  - **Tier 1 可选离线审计器**（仅 Python 3.8+ 标准库，零 `pip` 依赖）：`scripts/audit_artifacts.py` 提供网表语义审查、BOM/CPL 双语交叉校验（原生兼容 EasyEDA UTF-16LE TAB 导出）、Gerber 层与尺寸预检、`.eprj3` 语义 Diff、MCU 固件引脚头文件（`board_pins.h`）导出与 SHA256 发布清单生成。
+- **渐进式加载与硬件安全护栏**：`SKILL.md` 瘦身至 ~130 行核心路由，按任务按需读取 `references/`；严格遵循“以本机 `--help`/`doc` 为准”，禁止编造立创料号、禁止未经确认调用 `place*Order` / `get*OrderUrl` 下单接口，强制 AC 市电 / `>48V` / 锂电池人工安规停机与四级放行门禁。
 
-### 它做什么
-
-安装后，Agent 会：
-
-1. **检测客户端**：安装目录、可执行文件、发行版、版本、构建号、是否在 `PATH`
-   （对应 `scripts/detect-easyeda-cli.sh` / `.ps1`）。
-2. **运行时发现命令**：一律以本机版本的 `--help` 为准，不靠记忆。
-3. **安全驱动编辑器**：打开/修改 `.eprj3` 工程、通过快速的异步 Source API
-   读写原理图数据（并等待正确的落盘/画布屏障）、按需绘制画布、导出
-   netlist/BOM/Gerber/STEP/截图、通过 `doc` 命令族查询扩展 API 与设计文件格式，
-   并在用完时关闭自己创建的会话。
-
-### 环境要求
-
-| 项目 | 要求 |
-| --- | --- |
-| 嘉立创EDA专业版桌面客户端 | CLI 需 v4.1.70+；推荐 v4.1.118+（Source API 需 v4.1.83+，落盘等待需 v4.1.106+，画布一致性等待需 v4.1.118+） |
-| AI Agent | Claude Code，或其他会加载 `SKILL.md` 的 Agent |
-| 脚本运行环境 | Bash（macOS/Linux，或 Windows 的 Git Bash/WSL）**或** Windows PowerShell |
-
-客户端下载：[国际版 easyeda.com](https://easyeda.com/page/download)，
-[国内版 lceda.cn](https://lceda.cn/page/download)。浏览器版不支持 CLI；桌面客户端的
-在线 / 半离线 / 离线模式均支持 CLI。
-
-`SKILL.md` 中的示例使用国际版可执行文件 `easyeda-pro`；国内版请替换为
-`lceda-pro`。
-
-### 方法一：从 GitHub 下载 ZIP 安装（普通用户推荐，不需要 Git）
-
-1. 打开 **https://github.com/easyeda/easyeda-cli-skill**。
-2. 点击绿色 **Code** 按钮 → **Download ZIP**
-   （直链：<https://github.com/easyeda/easyeda-cli-skill/archive/refs/heads/main.zip>）。
-3. 解压 ZIP，会得到一个名为 `easyeda-cli-skill-main` 的文件夹。
-4. 把这个文件夹**重命名为** **`easyeda-cli`**。
-5. 把它放进个人 skills 目录：
-   - **Windows：** `C:\Users\<你的用户名>\.claude\skills\easyeda-cli`
-   - **macOS / Linux：** `~/.claude/skills/easyeda-cli`
-6. 检查目录结构：`SKILL.md` 必须**直接位于**该文件夹下，即
-   `...\.claude\skills\easyeda-cli\SKILL.md`。不要出现
-   `easyeda-cli\easyeda-cli-skill-main\SKILL.md` 这种多套一层的结构。
-7. 重启 Claude Code（或新开一个会话），让它加载 skill。
-
-如果本地已有同名的旧 skill，用这个文件夹替换它即可。
-
-#### 验证是否安装成功
+### 快速验证
 
 ```bash
-bash ~/.claude/skills/easyeda-cli/scripts/detect-easyeda-cli.sh --text
+bash ~/.agents/skills/easyeda-cli/scripts/detect-easyeda-cli.sh --text --doctor
 ```
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\.claude\skills\easyeda-cli\scripts\detect-easyeda-cli.ps1" -Text
+### 运行离线自测
+
+```bash
+bash ~/.agents/skills/easyeda-cli/tests/test_detect.sh
+python3 -m unittest discover -s ~/.agents/skills/easyeda-cli/tests -p "test_*.py" -v
+python3 ~/.agents/skills/easyeda-cli/tests/check_skill_integrity.py
 ```
 
-正常应输出检测到的发行版、安装目录、可执行文件和版本。若提示找不到，请先安装
-v4.1.70+ 的桌面客户端。
-
-### 方法二：复制一句话交给 AI Agent 安装
-
-把下面这句话复制给 Claude Code（或其他能执行命令、读写文件的 Agent）：
-
-> 请安装 Claude Code skill：从 https://github.com/easyeda/easyeda-cli-skill
-> 下载仓库 ZIP 并解压，把解压出的文件夹重命名为 `easyeda-cli` 后放到
-> `~/.claude/skills/easyeda-cli`（Windows 为
-> `%USERPROFILE%\.claude\skills\easyeda-cli`），确保 `SKILL.md` 直接位于该目录下，
-> 然后运行 `scripts/detect-easyeda-cli.sh --text`，并把检测到的嘉立创EDA专业版
-> 发行版、安装目录和版本告诉我。
-
-Agent 会自动完成下载、解压、放置和验证。如果安装后 skill 没有立即出现，重启
-Claude Code 或新开会话即可。
-
-### 怎么使用
-
-直接用自然语言提问，例如：
-
-- “检测我的嘉立创EDA装在哪里、是哪个发行版。”
-- “用 easyeda-cli 导出 `D:/work/board.eprj3` 的网表。”
-- “在嘉立创EDA里画出这个电路并保存成新工程。”
-
-skill 会在每个会话开始时先运行检测脚本，再用本机 `--help` 发现当前可用命令，
-然后才开始操作。
-
-### 仓库结构
-
-| 路径 | 用途 |
-| --- | --- |
-| `SKILL.md` | Agent 加载的 skill 指令 |
-| `scripts/detect-easyeda-cli.sh` | Linux / macOS / Windows（Git Bash、WSL）检测脚本 |
-| `scripts/detect-easyeda-cli.ps1` | Windows 原生 PowerShell 检测脚本 |
-| `scripts/detect-easyeda-cli.cmd` | cmd / 双击运行的 PowerShell 包装脚本 |
-| `README.md` | 本说明 |
-
-### 许可证
+### License
 
 [Apache-2.0](LICENSE)
-
-[回到顶部](#easyeda-cli-skill)
